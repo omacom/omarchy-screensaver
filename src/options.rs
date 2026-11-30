@@ -149,10 +149,14 @@ pub fn load_input(options: &Options) -> Result<String> {
 }
 
 /// Re-reads the configured input file between effects.
-/// Returns `None` if the file is missing, empty, or unreadable so callers keep
-/// the previous text instead of failing or flashing a fallback.
+/// Returns `None` if the target is not a regular file (e.g. a FIFO that could
+/// block the event loop), or if it is missing, empty, or unreadable, so callers
+/// keep the previous text instead of blocking, failing, or flashing a fallback.
 pub fn reload_input(options: &Options) -> Option<String> {
     let path = options.input_path.clone().or_else(default_input_path)?;
+    if !fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
     let value = fs::read_to_string(path).ok()?;
     if value.is_empty() {
         return None;
@@ -209,5 +213,53 @@ mod tests {
         .expect("unexpected help");
         assert!(options.force);
         assert_eq!(options.effect.as_deref(), Some("print"));
+    }
+
+    #[test]
+    fn reload_skips_fifo_without_blocking() {
+        use std::process::{self, Command};
+
+        let path = env::temp_dir().join(format!("omarchy-screensaver-fifo-{}", process::id()));
+        let _ = fs::remove_file(&path);
+        let status = Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+
+        let options = Options {
+            input_path: Some(path.clone()),
+            ..Options::default()
+        };
+        let reloaded = reload_input(&options);
+        let _ = fs::remove_file(&path);
+        assert_eq!(reloaded, None);
+    }
+
+    #[test]
+    fn reload_follows_symlink_to_regular_file() {
+        use std::os::unix::fs::symlink;
+        use std::process;
+
+        let target = env::temp_dir().join(format!(
+            "omarchy-screensaver-symlink-target-{}.txt",
+            process::id()
+        ));
+        let link = env::temp_dir().join(format!(
+            "omarchy-screensaver-symlink-{}.txt",
+            process::id()
+        ));
+        let _ = fs::remove_file(&link);
+        fs::write(&target, "LINKED").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let options = Options {
+            input_path: Some(link.clone()),
+            ..Options::default()
+        };
+        let reloaded = reload_input(&options);
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+        assert_eq!(reloaded.as_deref(), Some("LINKED"));
     }
 }
