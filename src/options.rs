@@ -125,6 +125,11 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn default_input_path() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config/omarchy/branding/screensaver.txt"))
+}
+
 pub fn load_input(options: &Options) -> Result<String> {
     if let Some(path) = &options.input_path {
         let value = fs::read_to_string(path)
@@ -134,15 +139,25 @@ pub fn load_input(options: &Options) -> Result<String> {
         }
         return Ok(value);
     }
-    if let Some(home) = env::var_os("HOME") {
-        let path = PathBuf::from(home).join(".config/omarchy/branding/screensaver.txt");
-        if let Ok(value) = fs::read_to_string(path)
-            && !value.is_empty()
-        {
-            return Ok(value);
-        }
+    if let Some(path) = default_input_path()
+        && let Ok(value) = fs::read_to_string(path)
+        && !value.is_empty()
+    {
+        return Ok(value);
     }
     Ok(include_str!("../assets/screensaver.txt").to_owned())
+}
+
+/// Re-reads the configured input file between effects.
+/// Returns `None` if the file is missing, empty, or unreadable so callers keep
+/// the previous text instead of failing or flashing a fallback.
+pub fn reload_input(options: &Options) -> Option<String> {
+    let path = options.input_path.clone().or_else(default_input_path)?;
+    let value = fs::read_to_string(path).ok()?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(value)
 }
 
 pub fn print_help() {
