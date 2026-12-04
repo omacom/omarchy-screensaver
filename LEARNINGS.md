@@ -14,7 +14,7 @@ Presentation has three independent gates:
 
 - content actually changed;
 - the 120 Hz deadline passed;
-- the compositor sent the previous `wl_surface.frame` callback and released the SHM slot.
+- the compositor sent the previous `wl_surface.frame` callback and a SHM buffer is available.
 
 This keeps effect timing identical while avoiding redundant rasterization and commits.
 
@@ -26,7 +26,7 @@ The largest configured output determines the shared ttfx cell grid. Every output
 
 ## Keep hot-path ownership explicit
 
-The animation owns one mutable cell vector. The VT parser fills it in place. Each output owns one persistent SHM buffer and one last-presented cell snapshot. The snapshot costs roughly 96 KiB at the benchmark's 182×45 grid but avoids rewriting a 56.25 MiB 5K buffer when only a small cell region changed. The rasterizer owns a glyph bitmap cache keyed by character and scale; no frame-sized image copy sits between stages.
+The animation owns one mutable cell vector. The VT parser fills it in place. Each output reuses its last SHM buffer if the compositor has released it. Compositors such as niri can keep that buffer until the next commit, so the output allocates a second buffer on demand. Each buffer keeps a cell snapshot, roughly 96 KiB at the benchmark's 182×45 grid. When switching buffers, the renderer updates the region that differs from either snapshot: one describes the pixels it will draw into, the other describes what's on screen. The rasterizer owns a glyph bitmap cache keyed by character and scale; no frame-sized image copy sits between stages.
 
 A stable change bit from the VT parser rejects completely unchanged engine output without a second full-grid hash. Catch-up simulation retains only the newest VT frame and defers parsing until a surface is ready to present. The overlay appears opaque with its first frame already drawn, and clipped cell glyphs make incremental redraw byte-identical to a full-frame oracle, and a full-surface Wayland opaque region lets the compositor skip blending the desktop underneath. Rasterization occurs only when a surface can immediately attach and commit its buffer.
 
