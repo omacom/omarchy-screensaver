@@ -20,6 +20,13 @@ pub struct Damage {
     pub height: i32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FrameGeometry {
+    pub buffer_size: (i32, i32),
+    pub grid: (i32, i32),
+    pub scale: i32,
+}
+
 pub struct Rasterizer {
     font: Font,
     glyphs: HashMap<(char, i32), Glyph>,
@@ -96,17 +103,44 @@ impl Rasterizer {
         rows: i32,
         scale: i32,
     ) -> Result<Option<Damage>> {
+        let geometry = FrameGeometry {
+            buffer_size: (width, height),
+            grid: (cols, rows),
+            scale,
+        };
+        self.render_buffer_delta(pixels, geometry, cells, previous, None)
+    }
+
+    pub(crate) fn render_buffer_delta(
+        &mut self,
+        pixels: &mut [u8],
+        geometry: FrameGeometry,
+        cells: &[Cell],
+        buffer_cells: &[Cell],
+        displayed: Option<&[Cell]>,
+    ) -> Result<Option<Damage>> {
+        let FrameGeometry {
+            buffer_size: (width, height),
+            grid: (cols, rows),
+            scale,
+        } = geometry;
         validate_target(pixels, width, height, cells, cols, rows)?;
         let count = cols.max(0) as usize * rows.max(0) as usize;
-        if previous.len() < count {
+        if buffer_cells.len() < count {
             return Err(anyhow!("previous cell buffer is smaller than the frame"));
+        }
+        if displayed.is_some_and(|frame| frame.len() < count) {
+            return Err(anyhow!("displayed cell buffer is smaller than the frame"));
         }
         let (mut min_col, mut min_row) = (cols, rows);
         let (mut max_col, mut max_row) = (-1, -1);
         for row in 0..rows {
             for col in 0..cols {
                 let index = row as usize * cols as usize + col as usize;
-                if cells[index] != previous[index] {
+                // Repair stale pixels in this buffer and damage changes from the frame on screen.
+                if cells[index] != buffer_cells[index]
+                    || displayed.is_some_and(|frame| cells[index] != frame[index])
+                {
                     min_col = min_col.min(col);
                     min_row = min_row.min(row);
                     max_col = max_col.max(col);
@@ -485,6 +519,52 @@ fn multiply(color: u8, alpha: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapping_buffers_repairs_stale_cells_and_damages_the_displayed_frame() {
+        let Ok(mut rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        let blank = Cell::default();
+        let block = Cell { ch: '█', ..blank };
+        let next = [blank; 3];
+        let displayed = [blank, blank, block];
+        let (width, height) = (3 * rasterizer.cell_width, rasterizer.cell_height);
+        let geometry = FrameGeometry {
+            buffer_size: (width, height),
+            grid: (3, 1),
+            scale: 1,
+        };
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        let mut expected = pixels.clone();
+        rasterizer
+            .render(&mut expected, width, height, &next, 3, 1, 1)
+            .unwrap();
+
+        // Even when the spare already holds the next frame, the rightmost block must disappear.
+        for (spare, x) in [
+            ([block, blank, blank], 0),
+            (next, 2 * rasterizer.cell_width),
+        ] {
+            rasterizer
+                .render(&mut pixels, width, height, &spare, 3, 1, 1)
+                .unwrap();
+            let damage = rasterizer
+                .render_buffer_delta(&mut pixels, geometry, &next, &spare, Some(&displayed))
+                .unwrap();
+            assert_eq!(
+                damage,
+                Some(Damage {
+                    x,
+                    y: 0,
+                    width: width - x,
+                    height
+                })
+            );
+            assert_eq!(pixels, expected);
+        }
+    }
 
     #[test]
     fn stacked_full_blocks_leave_no_seam() {
