@@ -6,6 +6,8 @@ use fontdue::{Font, FontSettings, Metrics};
 use crate::vt::Cell;
 
 const FONT_PX: f32 = 24.0; // Qt's 18 pt terminal font at the standard 96 DPI.
+/// The smallest font a narrow output may shrink to before the text is cropped instead.
+const MIN_FONT_PX: f32 = 12.0;
 
 struct Glyph {
     metrics: Metrics,
@@ -22,6 +24,7 @@ pub struct Damage {
 
 pub struct Rasterizer {
     font: Font,
+    font_px: f32,
     glyphs: HashMap<(char, i32), Glyph>,
     cell_width: i32,
     cell_height: i32,
@@ -42,19 +45,47 @@ impl Rasterizer {
             },
         )
         .map_err(|error| anyhow!("cannot parse monospace font {}: {error}", path.display()))?;
+        Self::with_font(font, FONT_PX)
+    }
+
+    fn with_font(font: Font, font_px: f32) -> Result<Self> {
         let line = font
-            .horizontal_line_metrics(FONT_PX)
+            .horizontal_line_metrics(font_px)
             .context("selected font has no horizontal metrics")?;
-        let cell_width = font.metrics('M', FONT_PX).advance_width.round().max(1.0) as i32;
+        let cell_width = font.metrics('M', font_px).advance_width.round().max(1.0) as i32;
         let cell_height = line.new_line_size.ceil().max(1.0) as i32;
         let ascent = line.ascent.ceil() as i32;
         Ok(Self {
             font,
+            font_px,
             glyphs: HashMap::new(),
             cell_width,
             cell_height,
             ascent,
         })
+    }
+
+    /// A rasterizer for an output `logical_width` pixels wide: the full font when `columns`
+    /// cells fit, else the largest smaller font that fits them, down to `MIN_FONT_PX`.
+    pub fn fitted(&self, logical_width: i32, columns: i32) -> Result<Self> {
+        let mut font_px = FONT_PX;
+        while font_px > MIN_FONT_PX {
+            let cell_width = self
+                .font
+                .metrics('M', font_px)
+                .advance_width
+                .round()
+                .max(1.0) as i32;
+            if logical_width / cell_width >= columns {
+                break;
+            }
+            font_px -= 1.0;
+        }
+        Self::with_font(self.font.clone(), font_px)
+    }
+
+    pub fn font_px(&self) -> f32 {
+        self.font_px
     }
 
     pub fn grid_size(&self, width: i32, height: i32, scale: i32) -> (i32, i32) {
@@ -209,7 +240,7 @@ impl Rasterizer {
                 let key = (cell.ch, scale);
                 let font = &self.font;
                 let glyph = self.glyphs.entry(key).or_insert_with(|| {
-                    let (metrics, coverage) = font.rasterize(cell.ch, FONT_PX * scale as f32);
+                    let (metrics, coverage) = font.rasterize(cell.ch, self.font_px * scale as f32);
                     Glyph { metrics, coverage }
                 });
                 let glyph_x = x + glyph.metrics.xmin;
@@ -485,6 +516,43 @@ fn multiply(color: u8, alpha: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wide_output_keeps_the_full_font() {
+        let Ok(rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        // 2560 px fits far more than the 85 columns of the 81-column logo plus margin.
+        let fitted = rasterizer.fitted(2560, 85).expect("fitted rasterizer");
+        assert_eq!(fitted.font_px(), FONT_PX);
+        assert_eq!(fitted.cell_width, rasterizer.cell_width);
+    }
+
+    #[test]
+    fn a_narrow_output_shrinks_the_font_until_the_columns_fit() {
+        let Ok(rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        // A 1080 px wide portrait output: the full font fits fewer than 85 columns.
+        assert!(1080 / rasterizer.cell_width < 85);
+        let fitted = rasterizer.fitted(1080, 85).expect("fitted rasterizer");
+        assert!(fitted.font_px() < FONT_PX);
+        assert!(1080 / fitted.cell_width >= 85);
+        let (cols, _) = fitted.grid_size(1080, 1920, 1);
+        assert!(cols >= 85);
+    }
+
+    #[test]
+    fn the_font_stops_shrinking_at_the_minimum() {
+        let Ok(rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        let fitted = rasterizer.fitted(100, 85).expect("fitted rasterizer");
+        assert_eq!(fitted.font_px(), MIN_FONT_PX);
+    }
 
     #[test]
     fn stacked_full_blocks_leave_no_seam() {

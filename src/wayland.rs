@@ -43,7 +43,7 @@ use wayland_client::{
 };
 
 use crate::{
-    engine::{Animation, FRAME_RATE},
+    engine::{Animation, FRAME_RATE, first_rng_state},
     options::Options,
     raster::{Damage, Rasterizer},
     vt::Cell,
@@ -77,6 +77,11 @@ struct OutputSurface {
     rendered_cells: Vec<Cell>,
     rendered_grid: (i32, i32),
     opaque_region: Option<(i32, i32)>,
+    /// Sized to this output's width, so a narrow output gets a smaller font, not a cropped text.
+    rasterizer: Option<Rasterizer>,
+    /// This output's own grid: a portrait output gets a portrait animation, not a crop of a
+    /// landscape one.
+    animation: Option<Animation>,
 }
 
 impl OutputSurface {
@@ -97,8 +102,12 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     last_pointer: Option<(f64, f64)>,
+    /// Loads the font once. Each output sizes its own rasterizer from it.
     rasterizer: Rasterizer,
-    animation: Option<Animation>,
+    /// The input's widest line plus a margin: the columns an output's font must fit.
+    fit_columns: i32,
+    /// Every output opens with the effect this RNG state picks.
+    first_rng: [u64; 4],
     input: String,
     options: Options,
     next_engine_tick: Instant,
@@ -132,6 +141,8 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
     let shm = Shm::bind(&globals, &qh).context("wl_shm unavailable")?;
     let pool = SlotPool::new(4, &shm).context("creating shared-memory pool")?;
     let now = Instant::now();
+    let fit_columns = fit_columns(&input);
+    let first_rng = first_rng_state(&options);
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -145,7 +156,8 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         pointer: None,
         last_pointer: None,
         rasterizer: Rasterizer::load()?,
-        animation: None,
+        fit_columns,
+        first_rng,
         input,
         options,
         next_engine_tick: now,
@@ -204,6 +216,8 @@ impl App {
             rendered_cells: Vec::new(),
             rendered_grid: (0, 0),
             opaque_region: None,
+            rasterizer: None,
+            animation: None,
         });
     }
 
@@ -231,12 +245,16 @@ impl App {
         let frame_duration = Duration::from_secs_f64(1.0 / FRAME_RATE as f64);
         let mut catchup = 0;
         while now >= self.next_engine_tick && catchup < 8 {
-            if let Some(animation) = &mut self.animation
-                && let Err(error) = animation.advance_deferred()
+            for animation in self
+                .surfaces
+                .iter_mut()
+                .filter_map(|surface| surface.animation.as_mut())
             {
-                self.failure = Some(error);
-                self.exit = true;
-                return;
+                if let Err(error) = animation.advance_deferred() {
+                    self.failure = Some(error);
+                    self.exit = true;
+                    return;
+                }
             }
             self.next_engine_tick += frame_duration;
             catchup += 1;
@@ -249,65 +267,63 @@ impl App {
                 .surfaces
                 .iter()
                 .any(|surface| surface.configured && surface.frame_ready);
-        let changed = if presentation_ready {
-            match self
-                .animation
-                .as_mut()
-                .expect("animation exists")
-                .rasterize_pending()
-            {
-                Ok(changed) => changed,
-                Err(error) => {
-                    self.failure = Some(error);
-                    self.exit = true;
-                    return;
-                }
-            }
-        } else {
-            false
-        };
-        if changed {
+        if presentation_ready {
             for surface in &mut self.surfaces {
-                surface.dirty = true;
+                let Some(animation) = surface.animation.as_mut() else {
+                    continue;
+                };
+                match animation.rasterize_pending() {
+                    Ok(changed) => surface.dirty |= changed,
+                    Err(error) => {
+                        self.failure = Some(error);
+                        self.exit = true;
+                        return;
+                    }
+                }
             }
         }
         self.present_dirty(qh, false);
     }
 
     fn ensure_animation(&mut self) -> Result<()> {
-        let Some((cols, rows)) = self
+        for surface in self
             .surfaces
-            .iter()
+            .iter_mut()
             .filter(|surface| surface.configured)
-            .map(|surface| {
-                let (width, height) = (
-                    surface.width * surface.scale,
-                    surface.height * surface.scale,
-                );
-                self.rasterizer.grid_size(width, height, surface.scale)
-            })
-            .max_by_key(|(cols, rows)| i64::from(*cols) * i64::from(*rows))
-        else {
-            return Ok(());
-        };
-        let cols = if self.options.cols > 0 {
-            self.options.cols
-        } else {
-            cols
-        };
-        let rows = if self.options.rows > 0 {
-            self.options.rows
-        } else {
-            rows
-        };
-        match &mut self.animation {
-            Some(animation) => animation.resize(cols, rows)?,
-            None => {
-                let mut animation =
-                    Animation::new(self.input.clone(), self.options.clone(), cols, rows)?;
-                // The overlay is opaque from its first commit, so that commit needs the first frame on it.
-                animation.advance()?;
-                self.animation = Some(animation);
+        {
+            if surface.rasterizer.is_none() {
+                surface.rasterizer = Some(self.rasterizer.fitted(surface.width, self.fit_columns)?);
+            }
+            let rasterizer = surface.rasterizer.as_ref().expect("rasterizer exists");
+            let (cols, rows) = rasterizer.grid_size(
+                surface.width * surface.scale,
+                surface.height * surface.scale,
+                surface.scale,
+            );
+            let cols = if self.options.cols > 0 {
+                self.options.cols
+            } else {
+                cols
+            };
+            let rows = if self.options.rows > 0 {
+                self.options.rows
+            } else {
+                rows
+            };
+            match &mut surface.animation {
+                Some(animation) => animation.resize(cols, rows)?,
+                None => {
+                    let mut animation = Animation::starting_from(
+                        self.input.clone(),
+                        self.options.clone(),
+                        cols,
+                        rows,
+                        Some(self.first_rng),
+                    )?;
+                    // The overlay is opaque from its first commit, so that commit needs the first frame on it.
+                    animation.advance()?;
+                    surface.animation = Some(animation);
+                }
             }
         }
         Ok(())
@@ -318,25 +334,30 @@ impl App {
         if !force && now < self.next_present {
             return;
         }
-        let Some(animation) = &self.animation else {
-            return;
-        };
-        let (cells, cols, rows) = (animation.cells(), animation.cols(), animation.rows());
         let mut committed = false;
         for surface in &mut self.surfaces {
             if !surface.configured || !surface.dirty || !surface.frame_ready {
                 continue;
             }
-            match present_surface(
+            // Taken out for the call, which also needs the rest of the surface mutably.
+            let (Some(animation), Some(mut rasterizer)) =
+                (surface.animation.take(), surface.rasterizer.take())
+            else {
+                continue;
+            };
+            let result = present_surface(
                 &self.compositor,
                 &mut self.pool,
-                &mut self.rasterizer,
+                &mut rasterizer,
                 surface,
                 qh,
-                cells,
-                cols,
-                rows,
-            ) {
+                animation.cells(),
+                animation.cols(),
+                animation.rows(),
+            );
+            surface.animation = Some(animation);
+            surface.rasterizer = Some(rasterizer);
+            match result {
                 Ok(did_commit) => committed |= did_commit,
                 Err(error) => {
                     self.failure = Some(error);
@@ -375,7 +396,9 @@ fn present_surface(
         let (buffer, canvas) = pool
             .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
             .context("creating layer buffer")?;
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(
+            rasterizer, surface, canvas, width, height, cells, cols, rows,
+        )?;
         buffer
             .attach_to(surface.layer.wl_surface())
             .context("attaching layer buffer")?;
@@ -385,7 +408,9 @@ fn present_surface(
         let Some(canvas) = pool.canvas(surface.buffer.as_ref().expect("buffer exists")) else {
             return Ok(false);
         };
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(
+            rasterizer, surface, canvas, width, height, cells, cols, rows,
+        )?;
         let Some(damage) = damage else {
             surface.dirty = false;
             return Ok(false);
@@ -447,8 +472,8 @@ fn raster_surface(
     cols: i32,
     rows: i32,
 ) -> Result<Option<Damage>> {
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
+    let can_update_incrementally =
+        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -461,15 +486,7 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
+        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
         Some(Damage {
             x: 0,
             y: 0,
@@ -483,6 +500,16 @@ fn raster_surface(
         surface.rendered_grid = (cols, rows);
     }
     Ok(damage)
+}
+
+/// The columns an output's font must fit: the input's widest line plus two cells on each side.
+fn fit_columns(input: &str) -> i32 {
+    let widest = input
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    i32::try_from(widest).unwrap_or(i32::MAX).saturating_add(4)
 }
 
 impl CompositorHandler for App {
@@ -597,8 +624,13 @@ impl LayerShellHandler for App {
         else {
             return;
         };
-        surface.width = NonZeroU32::new(configure.new_size.0)
+        let width = NonZeroU32::new(configure.new_size.0)
             .map_or(surface.width.max(1), |value| value.get() as i32);
+        if width != surface.width {
+            // Fit the font to the new width.
+            surface.rasterizer = None;
+        }
+        surface.width = width;
         surface.height = NonZeroU32::new(configure.new_size.1)
             .map_or(surface.height.max(1), |value| value.get() as i32);
         surface.configured = true;
@@ -783,7 +815,13 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 
 #[cfg(test)]
 mod tests {
-    use super::{AxisScroll, KeyboardTransition, scrolled};
+    use super::{AxisScroll, KeyboardTransition, fit_columns, scrolled};
+
+    #[test]
+    fn fit_columns_is_the_widest_line_plus_a_margin() {
+        assert_eq!(fit_columns("ab\nabcdé\n"), 9);
+        assert_eq!(fit_columns(""), 4);
+    }
 
     #[test]
     fn only_a_scroll_with_distance_is_user_activity() {
