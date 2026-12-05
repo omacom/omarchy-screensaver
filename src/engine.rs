@@ -30,13 +30,26 @@ pub struct Animation {
     pending_frame: Option<String>,
     cols: i32,
     rows: i32,
+    first_rng: Option<[u64; 4]>,
 }
 
 impl Animation {
     pub fn new(input: String, options: Options, cols: i32, rows: i32) -> Result<Self> {
+        Self::starting_from(input, options, cols, rows, None)
+    }
+
+    /// Like `new`, but the first effect (and its rebuild on a resize) draws from this RNG
+    /// state, so animations of different sizes that share it open with the same effect.
+    pub fn starting_from(
+        input: String,
+        options: Options,
+        cols: i32,
+        rows: i32,
+        first_rng: Option<[u64; 4]>,
+    ) -> Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let running = build_effect(&input, &options, cols, rows)?;
+        let running = build_effect(&input, &options, cols, rows, first_rng)?;
         Ok(Self {
             input,
             options,
@@ -45,6 +58,7 @@ impl Animation {
             pending_frame: None,
             cols,
             rows,
+            first_rng,
         })
     }
 
@@ -58,7 +72,7 @@ impl Animation {
         self.cells
             .resize(cols as usize * rows as usize, Cell::default());
         self.pending_frame = None;
-        self.running = build_effect(&self.input, &self.options, cols, rows)?;
+        self.running = build_effect(&self.input, &self.options, cols, rows, self.first_rng)?;
         Ok(())
     }
 
@@ -88,7 +102,9 @@ impl Animation {
         match self.running.effect.next_frame(&mut self.running.ctx) {
             Some(frame) => Ok(frame),
             None => {
-                self.running = build_effect(&self.input, &self.options, self.cols, self.rows)?;
+                self.first_rng = None;
+                self.running =
+                    build_effect(&self.input, &self.options, self.cols, self.rows, None)?;
                 self.running
                     .effect
                     .next_frame(&mut self.running.ctx)
@@ -114,11 +130,20 @@ impl Animation {
     }
 }
 
-fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<RunningEffect> {
-    let mut rng = options
-        .seed
-        .map(Rng::seeded)
-        .unwrap_or_else(Rng::from_entropy);
+fn build_effect(
+    input: &str,
+    options: &Options,
+    cols: i32,
+    rows: i32,
+    rng_state: Option<[u64; 4]>,
+) -> Result<RunningEffect> {
+    let mut rng = match rng_state {
+        Some(state) => Rng::from_state(state),
+        None => options
+            .seed
+            .map(Rng::seeded)
+            .unwrap_or_else(Rng::from_entropy),
+    };
     let (name, command) = pick_effect(
         options.effect.as_deref(),
         &options.include_effects,
@@ -134,6 +159,15 @@ fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<
         .build(&mut ctx)
         .map_err(|error| anyhow!("effect.build: {error}"))?;
     Ok(RunningEffect { ctx, effect, name })
+}
+
+/// The RNG state a run's first effect would draw from: the `--seed` one, or a fresh one.
+pub fn first_rng_state(options: &Options) -> [u64; 4] {
+    options
+        .seed
+        .map(Rng::seeded)
+        .unwrap_or_else(Rng::from_entropy)
+        .state()
 }
 
 fn effect_names() -> Vec<String> {

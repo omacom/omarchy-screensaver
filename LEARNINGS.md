@@ -22,7 +22,7 @@ This keeps effect timing identical while avoiding redundant rasterization and co
 
 One `wlr-layer-shell` overlay is bound to each `wl_output`. All edges are anchored, size is compositor-selected, layer is `Overlay`, exclusive zone is `-1`, and keyboard interactivity is `Exclusive`. Configure and scale events are the only geometry authority.
 
-The largest configured output determines the shared ttfx cell grid. Every output renders that same frame centered in its own buffer. Buffer scale controls physical raster dimensions, so an 18 pt-equivalent font remains the same logical size on HiDPI outputs.
+Each configured output runs its own ttfx animation on a grid of its own size. A shared grid sized by the largest output cropped every other output: a portrait monitor next to a landscape one showed the middle of a landscape frame, and the logo lost both ends. All outputs open with the same effect, because their first effect draws from one shared RNG state. After that, each output picks its next effect when its own effect ends. Each output also sizes its own font: the full 24 px when the input's widest line plus four cells fits the output's logical width, else the largest smaller size that fits, down to 12 px. Buffer scale controls physical raster dimensions, so an 18 pt-equivalent font remains the same logical size on HiDPI outputs.
 
 ## Keep hot-path ownership explicit
 
