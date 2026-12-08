@@ -76,3 +76,68 @@ fn invalid_argument_returns_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown arg --not-an-option"));
 }
+
+fn non_space_after_print(effect_args: &str) -> usize {
+    let output = binary()
+        .args([
+            "--headless",
+            "--frames",
+            "30",
+            "--effect",
+            "print",
+            "--cols",
+            "40",
+            "--rows",
+            "12",
+            "--seed",
+            "1",
+            "--input",
+            "assets/screensaver.txt",
+            "--effect-args",
+            effect_args,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    stdout
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("non_space="))
+        .expect("non_space in headless report")
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn effect_args_reach_the_effect() {
+    let slow = non_space_after_print("--print-speed 1");
+    let fast = non_space_after_print("--print-speed 10");
+    assert!(
+        fast > slow,
+        "--print-speed 10 printed {fast} cells, --print-speed 1 printed {slow}"
+    );
+}
+
+#[test]
+fn unknown_effect_arg_fails_with_ttfx_message() {
+    let output = binary()
+        .args([
+            "--headless",
+            "--frames",
+            "1",
+            "--effect",
+            "print",
+            "--effect-args",
+            "--bogus 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid --effect-args for 'print'"), "{stderr}");
+    assert!(stderr.contains("unexpected argument '--bogus'"), "{stderr}");
+}

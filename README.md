@@ -21,6 +21,7 @@ omarchy-launch-screensaver [force] [options]
 - `force`: start even when the toggle is set or the session is locked
 - `--input PATH`: draw this file instead of the branding text
 - `--effect NAME`: pin one effect instead of picking at random; the names are ttfx's effects (`ttfx --help`)
+- `--effect-args "ARGS"`: pass ttfx options to the pinned effect, such as `--effect matrix --effect-args "--rain-color-gradient 7dcfff 7aa2f7 bb9af7"`; `ttfx <effect> --help` lists them
 - `--include-effects LIST`, `--exclude-effects LIST`: narrow the random pick
 - `--seed N`: repeat the same effect and animation
 - `--headless --frames N --cols N --rows N`: render without a display, for tests
