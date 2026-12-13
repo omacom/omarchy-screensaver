@@ -61,6 +61,7 @@ fn main() {
         options,
         cols,
         rows,
+        &[],
     )
     .expect("create animation");
     let mut pixels = vec![0u8; physical_width as usize * physical_height as usize * 4];
@@ -140,7 +141,7 @@ fn advance_and_render(
 ) {
     for _ in 0..frames {
         for _ in 0..ENGINE_STEPS_PER_PRESENT {
-            animation.advance().expect("advance ttfx");
+            animation.advance(Vec::new).expect("advance ttfx");
         }
         let current = animation.cells();
         if previous_cells.len() == current.len() {

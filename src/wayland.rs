@@ -77,12 +77,45 @@ struct OutputSurface {
     rendered_cells: Vec<Cell>,
     rendered_grid: (i32, i32),
     opaque_region: Option<(i32, i32)>,
+    animation: Option<Animation>,
 }
 
 impl OutputSurface {
     fn matches(&self, surface: &wl_surface::WlSurface) -> bool {
         self.layer.wl_surface() == surface
     }
+}
+
+/// The outputs other than the one being visited.
+#[derive(Clone, Copy)]
+struct Others<'a> {
+    before: &'a [OutputSurface],
+    after: &'a [OutputSurface],
+}
+
+impl<'a> Others<'a> {
+    /// The effects these outputs are showing. Gathered only when an effect is picked.
+    fn effects(self) -> Vec<&'a str> {
+        self.before
+            .iter()
+            .chain(self.after)
+            .filter_map(|surface| surface.animation.as_ref())
+            .map(Animation::effect_name)
+            .collect()
+    }
+}
+
+/// Calls `f` with each output and the other outputs.
+fn for_each_output(
+    surfaces: &mut [OutputSurface],
+    mut f: impl FnMut(&mut OutputSurface, Others<'_>) -> Result<()>,
+) -> Result<()> {
+    for index in 0..surfaces.len() {
+        let (before, rest) = surfaces.split_at_mut(index);
+        let (current, after) = rest.split_first_mut().expect("index is in bounds");
+        f(current, Others { before, after })?;
+    }
+    Ok(())
 }
 
 struct App {
@@ -98,7 +131,6 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     last_pointer: Option<(f64, f64)>,
     rasterizer: Rasterizer,
-    animation: Option<Animation>,
     input: String,
     options: Options,
     next_engine_tick: Instant,
@@ -145,7 +177,6 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         pointer: None,
         last_pointer: None,
         rasterizer: Rasterizer::load()?,
-        animation: None,
         input,
         options,
         next_engine_tick: now,
@@ -204,6 +235,7 @@ impl App {
             rendered_cells: Vec::new(),
             rendered_grid: (0, 0),
             opaque_region: None,
+            animation: None,
         });
     }
 
@@ -231,9 +263,12 @@ impl App {
         let frame_duration = Duration::from_secs_f64(1.0 / FRAME_RATE as f64);
         let mut catchup = 0;
         while now >= self.next_engine_tick && catchup < 8 {
-            if let Some(animation) = &mut self.animation
-                && let Err(error) = animation.advance_deferred()
-            {
+            if let Err(error) = for_each_output(&mut self.surfaces, |surface, others| {
+                match &mut surface.animation {
+                    Some(animation) => animation.advance_deferred(|| others.effects()),
+                    None => Ok(()),
+                }
+            }) {
                 self.failure = Some(error);
                 self.exit = true;
                 return;
@@ -249,68 +284,68 @@ impl App {
                 .surfaces
                 .iter()
                 .any(|surface| surface.configured && surface.frame_ready);
-        let changed = if presentation_ready {
-            match self
-                .animation
-                .as_mut()
-                .expect("animation exists")
-                .rasterize_pending()
-            {
-                Ok(changed) => changed,
-                Err(error) => {
-                    self.failure = Some(error);
-                    self.exit = true;
-                    return;
-                }
-            }
-        } else {
-            false
-        };
-        if changed {
+        if presentation_ready {
             for surface in &mut self.surfaces {
-                surface.dirty = true;
+                // A surface still waiting on its frame callback keeps only its newest unparsed frame.
+                if !surface.configured || !surface.frame_ready {
+                    continue;
+                }
+                let Some(animation) = &mut surface.animation else {
+                    continue;
+                };
+                match animation.rasterize_pending() {
+                    Ok(changed) => surface.dirty |= changed,
+                    Err(error) => {
+                        self.failure = Some(error);
+                        self.exit = true;
+                        return;
+                    }
+                }
             }
         }
         self.present_dirty(qh, false);
     }
 
+    /// Gives every configured output its own animation, sized to that output's cell grid.
     fn ensure_animation(&mut self) -> Result<()> {
-        let Some((cols, rows)) = self
-            .surfaces
-            .iter()
-            .filter(|surface| surface.configured)
-            .map(|surface| {
-                let (width, height) = (
-                    surface.width * surface.scale,
-                    surface.height * surface.scale,
-                );
-                self.rasterizer.grid_size(width, height, surface.scale)
-            })
-            .max_by_key(|(cols, rows)| i64::from(*cols) * i64::from(*rows))
-        else {
-            return Ok(());
-        };
-        let cols = if self.options.cols > 0 {
-            self.options.cols
-        } else {
-            cols
-        };
-        let rows = if self.options.rows > 0 {
-            self.options.rows
-        } else {
-            rows
-        };
-        match &mut self.animation {
-            Some(animation) => animation.resize(cols, rows)?,
-            None => {
-                let mut animation =
-                    Animation::new(self.input.clone(), self.options.clone(), cols, rows)?;
-                // The overlay is opaque from its first commit, so that commit needs the first frame on it.
-                animation.advance()?;
-                self.animation = Some(animation);
+        let rasterizer = &self.rasterizer;
+        let (input, options) = (&self.input, &self.options);
+        for_each_output(&mut self.surfaces, |surface, others| {
+            if !surface.configured {
+                return Ok(());
             }
-        }
-        Ok(())
+            let (grid_cols, grid_rows) = rasterizer.grid_size(
+                surface.width * surface.scale,
+                surface.height * surface.scale,
+                surface.scale,
+            );
+            let cols = if options.cols > 0 {
+                options.cols
+            } else {
+                grid_cols
+            };
+            let rows = if options.rows > 0 {
+                options.rows
+            } else {
+                grid_rows
+            };
+            match &mut surface.animation {
+                Some(animation) => animation.resize(cols, rows, || others.effects())?,
+                None => {
+                    let mut animation = Animation::new(
+                        input.clone(),
+                        options.clone(),
+                        cols,
+                        rows,
+                        &others.effects(),
+                    )?;
+                    // The overlay is opaque from its first commit, so that commit needs the first frame on it.
+                    animation.advance(|| others.effects())?;
+                    surface.animation = Some(animation);
+                }
+            }
+            Ok(())
+        })
     }
 
     fn present_dirty(&mut self, qh: &QueueHandle<Self>, force: bool) {
@@ -318,25 +353,27 @@ impl App {
         if !force && now < self.next_present {
             return;
         }
-        let Some(animation) = &self.animation else {
-            return;
-        };
-        let (cells, cols, rows) = (animation.cells(), animation.cols(), animation.rows());
         let mut committed = false;
         for surface in &mut self.surfaces {
             if !surface.configured || !surface.dirty || !surface.frame_ready {
                 continue;
             }
-            match present_surface(
+            // Lent out for the draw, so the surface and its own frame can be borrowed together.
+            let Some(animation) = surface.animation.take() else {
+                continue;
+            };
+            let presented = present_surface(
                 &self.compositor,
                 &mut self.pool,
                 &mut self.rasterizer,
                 surface,
                 qh,
-                cells,
-                cols,
-                rows,
-            ) {
+                animation.cells(),
+                animation.cols(),
+                animation.rows(),
+            );
+            surface.animation = Some(animation);
+            match presented {
                 Ok(did_commit) => committed |= did_commit,
                 Err(error) => {
                     self.failure = Some(error);
@@ -375,7 +412,9 @@ fn present_surface(
         let (buffer, canvas) = pool
             .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
             .context("creating layer buffer")?;
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(
+            rasterizer, surface, canvas, width, height, cells, cols, rows,
+        )?;
         buffer
             .attach_to(surface.layer.wl_surface())
             .context("attaching layer buffer")?;
@@ -385,7 +424,9 @@ fn present_surface(
         let Some(canvas) = pool.canvas(surface.buffer.as_ref().expect("buffer exists")) else {
             return Ok(false);
         };
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(
+            rasterizer, surface, canvas, width, height, cells, cols, rows,
+        )?;
         let Some(damage) = damage else {
             surface.dirty = false;
             return Ok(false);
@@ -447,8 +488,8 @@ fn raster_surface(
     cols: i32,
     rows: i32,
 ) -> Result<Option<Damage>> {
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
+    let can_update_incrementally =
+        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -461,15 +502,7 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
+        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
         Some(Damage {
             x: 0,
             y: 0,
