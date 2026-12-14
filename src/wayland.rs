@@ -44,6 +44,7 @@ use wayland_client::{
 
 use crate::{
     engine::{Animation, FRAME_RATE},
+    one_way_out,
     options::Options,
     raster::{Damage, Rasterizer},
     vt::Cell,
@@ -99,6 +100,7 @@ struct App {
     last_pointer: Option<(f64, f64)>,
     rasterizer: Rasterizer,
     animation: Option<Animation>,
+    film_start: Option<Instant>,
     input: String,
     options: Options,
     next_engine_tick: Instant,
@@ -146,6 +148,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         last_pointer: None,
         rasterizer: Rasterizer::load()?,
         animation: None,
+        film_start: options.uses_film(&input).then_some(now),
         input,
         options,
         next_engine_tick: now,
@@ -157,10 +160,11 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
 
     while !app.exit {
         let now = Instant::now();
+        let wake_ms = if app.film_start.is_some() { 34 } else { 8 };
         let timeout = app
             .next_engine_tick
             .saturating_duration_since(now)
-            .min(Duration::from_millis(8));
+            .min(Duration::from_millis(wake_ms));
         event_loop
             .dispatch(timeout, &mut app)
             .context("dispatching Wayland events")?;
@@ -223,6 +227,20 @@ impl App {
             self.request_dismiss();
             return;
         }
+        if self.exit {
+            return;
+        }
+        if let Some(start) = self.film_start {
+            if now >= self.next_engine_tick {
+                let elapsed = now.duration_since(start);
+                self.next_engine_tick = start + one_way_out::next_tick(elapsed);
+                for surface in &mut self.surfaces {
+                    surface.dirty = true;
+                }
+                self.present_dirty(qh, false);
+            }
+            return;
+        }
         if let Err(error) = self.ensure_animation() {
             self.failure = Some(error);
             self.exit = true;
@@ -275,6 +293,9 @@ impl App {
     }
 
     fn ensure_animation(&mut self) -> Result<()> {
+        if self.film_start.is_some() {
+            return Ok(());
+        }
         let Some((cols, rows)) = self
             .surfaces
             .iter()
@@ -318,10 +339,13 @@ impl App {
         if !force && now < self.next_present {
             return;
         }
-        let Some(animation) = &self.animation else {
+        let frame = if let Some(start) = self.film_start {
+            Frame::Film(now.duration_since(start))
+        } else if let Some(animation) = &self.animation {
+            Frame::Text(animation)
+        } else {
             return;
         };
-        let (cells, cols, rows) = (animation.cells(), animation.cols(), animation.rows());
         let mut committed = false;
         for surface in &mut self.surfaces {
             if !surface.configured || !surface.dirty || !surface.frame_ready {
@@ -333,9 +357,7 @@ impl App {
                 &mut self.rasterizer,
                 surface,
                 qh,
-                cells,
-                cols,
-                rows,
+                frame,
             ) {
                 Ok(did_commit) => committed |= did_commit,
                 Err(error) => {
@@ -345,22 +367,25 @@ impl App {
                 }
             }
         }
-        if committed {
+        if committed && self.film_start.is_none() {
             self.next_present = now + Duration::from_secs_f64(1.0 / FRAME_RATE as f64);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+enum Frame<'a> {
+    Film(Duration),
+    Text(&'a Animation),
+}
+
 fn present_surface(
     compositor: &CompositorState,
     pool: &mut SlotPool,
     rasterizer: &mut Rasterizer,
     surface: &mut OutputSurface,
     qh: &QueueHandle<App>,
-    cells: &[Cell],
-    cols: i32,
-    rows: i32,
+    frame: Frame<'_>,
 ) -> Result<bool> {
     let width = surface.width * surface.scale;
     let height = surface.height * surface.scale;
@@ -375,7 +400,7 @@ fn present_surface(
         let (buffer, canvas) = pool
             .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
             .context("creating layer buffer")?;
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(rasterizer, surface, canvas, width, height, frame)?;
         buffer
             .attach_to(surface.layer.wl_surface())
             .context("attaching layer buffer")?;
@@ -385,7 +410,7 @@ fn present_surface(
         let Some(canvas) = pool.canvas(surface.buffer.as_ref().expect("buffer exists")) else {
             return Ok(false);
         };
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(rasterizer, surface, canvas, width, height, frame)?;
         let Some(damage) = damage else {
             surface.dirty = false;
             return Ok(false);
@@ -436,19 +461,28 @@ fn update_opaque_region(compositor: &CompositorState, surface: &mut OutputSurfac
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn raster_surface(
     rasterizer: &mut Rasterizer,
     surface: &mut OutputSurface,
     pixels: &mut [u8],
     width: i32,
     height: i32,
-    cells: &[Cell],
-    cols: i32,
-    rows: i32,
+    frame: Frame<'_>,
 ) -> Result<Option<Damage>> {
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
+    let (cells, cols, rows) = match frame {
+        Frame::Film(elapsed) => {
+            one_way_out::render(pixels, width, height, elapsed);
+            return Ok(Some(Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }));
+        }
+        Frame::Text(animation) => (animation.cells(), animation.cols(), animation.rows()),
+    };
+    let can_update_incrementally =
+        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -461,15 +495,7 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
+        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
         Some(Damage {
             x: 0,
             y: 0,

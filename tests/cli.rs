@@ -76,3 +76,16 @@ fn invalid_argument_returns_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown arg --not-an-option"));
 }
+
+#[test]
+fn explicit_film_runs_headless() {
+    let output = binary()
+        .args(["--headless", "--effect", "one-way-out", "--frames", "2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("frames=2 pixels=960x540 effect=one-way-out")
+    );
+}
