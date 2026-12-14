@@ -78,13 +78,14 @@ fn invalid_argument_returns_usage_error() {
 }
 
 #[test]
-fn explicit_grid_runs_headless() {
+fn explicit_film_runs_headless() {
     let output = binary()
-        .args(["--headless", "--effect", "grid", "--frames", "2"])
+        .args(["--headless", "--effect", "one-way-out", "--frames", "2"])
         .output()
         .unwrap();
     assert!(output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("frames=2 pixels=960x540 effect=grid")
+        String::from_utf8_lossy(&output.stdout)
+            .contains("frames=2 pixels=960x540 effect=one-way-out")
     );
 }

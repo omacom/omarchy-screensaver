@@ -50,9 +50,9 @@ impl Default for Options {
 }
 
 impl Options {
-    pub fn uses_grid(&self, input: &str) -> bool {
+    pub fn uses_film(&self, input: &str) -> bool {
         if let Some(effect) = &self.effect {
-            return effect == "grid";
+            return effect == "one-way-out";
         }
         !self.random_effect
             && !self.headless
@@ -66,7 +66,7 @@ impl Options {
             && self.anchor_text == "c"
             && self.cols == 0
             && self.rows == 0
-            && (input.trim_end() == crate::grid::LOGO.trim_end()
+            && (input.trim_end() == crate::one_way_out::LOGO.trim_end()
                 || input.trim_end() == include_str!("../assets/screensaver.txt").trim_end())
     }
 }
@@ -185,7 +185,7 @@ Frames are committed only after content invalidation and compositor readiness.
   force, --force          launch even if screensaver toggle is off
   -h, --help              show this help
   -i, --input PATH        input text (also --input-file)
-  --effect NAME           loop grid or a named ttfx effect
+  --effect NAME           loop one-way-out or a named ttfx effect
   -R, --random-effect     pick a random ttfx effect
   --include-effects LIST  limit random pick (comma-separated)
   --exclude-effects LIST  skip these when random
@@ -201,7 +201,7 @@ Frames are committed only after content invalidation and compositor readiness.
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)
 
-Grid runs by default with stock branding. Custom text uses ttfx.
+One Way Out runs by default with stock branding. Custom text uses ttfx.
 Input file default: ~/.config/omarchy/branding/screensaver.txt
 then the bundled assets/screensaver.txt.
 "#
@@ -213,19 +213,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grid_respects_branding_and_text_options() {
-        let stock = crate::grid::LOGO;
-        let uses_grid = |args: &[&str], text: &str| {
+    fn film_respects_branding_and_text_options() {
+        let stock = crate::one_way_out::LOGO;
+        let uses_film = |args: &[&str], text: &str| {
             parse_from(args.iter().map(|s| s.to_string()))
                 .unwrap()
                 .unwrap()
-                .uses_grid(text)
+                .uses_film(text)
         };
-        assert!(uses_grid(&[], stock));
-        assert!(uses_grid(&["force"], stock.trim_end()));
-        assert!(uses_grid(&[], include_str!("../assets/screensaver.txt")));
-        assert!(!uses_grid(&[], "Back in five"));
-        assert!(uses_grid(&["--effect=grid"], "Back in five"));
+        assert!(uses_film(&[], stock));
+        assert!(uses_film(&["force"], stock.trim_end()));
+        assert!(uses_film(&[], include_str!("../assets/screensaver.txt")));
+        assert!(!uses_film(&[], "Back in five"));
+        assert!(uses_film(&["--effect=one-way-out"], "Back in five"));
         for args in [
             vec!["--input", "file"],
             vec!["--effect=print"],
@@ -234,9 +234,9 @@ mod tests {
             vec!["--include-effects=print"],
             vec!["--exclude-effects=print"],
             vec!["--headless"],
-            vec!["--effect=grid", "--random"],
+            vec!["--effect=one-way-out", "--random"],
         ] {
-            assert!(!uses_grid(&args, stock), "{args:?}");
+            assert!(!uses_film(&args, stock), "{args:?}");
         }
     }
 

@@ -44,7 +44,7 @@ use wayland_client::{
 
 use crate::{
     engine::{Animation, FRAME_RATE},
-    grid,
+    one_way_out,
     options::Options,
     raster::{Damage, Rasterizer},
     vt::Cell,
@@ -100,7 +100,7 @@ struct App {
     last_pointer: Option<(f64, f64)>,
     rasterizer: Rasterizer,
     animation: Option<Animation>,
-    grid_start: Option<Instant>,
+    film_start: Option<Instant>,
     input: String,
     options: Options,
     next_engine_tick: Instant,
@@ -148,7 +148,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         last_pointer: None,
         rasterizer: Rasterizer::load()?,
         animation: None,
-        grid_start: options.uses_grid(&input).then_some(now),
+        film_start: options.uses_film(&input).then_some(now),
         input,
         options,
         next_engine_tick: now,
@@ -160,7 +160,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
 
     while !app.exit {
         let now = Instant::now();
-        let wake_ms = if app.grid_start.is_some() { 34 } else { 8 };
+        let wake_ms = if app.film_start.is_some() { 34 } else { 8 };
         let timeout = app
             .next_engine_tick
             .saturating_duration_since(now)
@@ -230,10 +230,10 @@ impl App {
         if self.exit {
             return;
         }
-        if let Some(start) = self.grid_start {
+        if let Some(start) = self.film_start {
             if now >= self.next_engine_tick {
                 let elapsed = now.duration_since(start);
-                self.next_engine_tick = start + grid::next_tick(elapsed);
+                self.next_engine_tick = start + one_way_out::next_tick(elapsed);
                 for surface in &mut self.surfaces {
                     surface.dirty = true;
                 }
@@ -293,7 +293,7 @@ impl App {
     }
 
     fn ensure_animation(&mut self) -> Result<()> {
-        if self.grid_start.is_some() {
+        if self.film_start.is_some() {
             return Ok(());
         }
         let Some((cols, rows)) = self
@@ -339,8 +339,8 @@ impl App {
         if !force && now < self.next_present {
             return;
         }
-        let frame = if let Some(start) = self.grid_start {
-            Frame::Grid(now.duration_since(start))
+        let frame = if let Some(start) = self.film_start {
+            Frame::Film(now.duration_since(start))
         } else if let Some(animation) = &self.animation {
             Frame::Text(animation)
         } else {
@@ -367,7 +367,7 @@ impl App {
                 }
             }
         }
-        if committed && self.grid_start.is_none() {
+        if committed && self.film_start.is_none() {
             self.next_present = now + Duration::from_secs_f64(1.0 / FRAME_RATE as f64);
         }
     }
@@ -375,7 +375,7 @@ impl App {
 
 #[derive(Clone, Copy)]
 enum Frame<'a> {
-    Grid(Duration),
+    Film(Duration),
     Text(&'a Animation),
 }
 
@@ -470,8 +470,8 @@ fn raster_surface(
     frame: Frame<'_>,
 ) -> Result<Option<Damage>> {
     let (cells, cols, rows) = match frame {
-        Frame::Grid(elapsed) => {
-            grid::render(rasterizer, pixels, width, height, elapsed);
+        Frame::Film(elapsed) => {
+            one_way_out::render(pixels, width, height, elapsed);
             return Ok(Some(Damage {
                 x: 0,
                 y: 0,

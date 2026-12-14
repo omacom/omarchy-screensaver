@@ -65,15 +65,14 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
     let cols = if options.cols > 0 { options.cols } else { 80 };
     let rows = if options.rows > 0 { options.rows } else { 24 };
     let frame_count = options.frames;
-    if options.uses_grid(&input) {
-        use omarchy_launch_screensaver::{grid, raster::Rasterizer};
-        let mut raster = Rasterizer::load()?;
+    if options.uses_film(&input) {
+        use omarchy_launch_screensaver::one_way_out;
         let mut pixels = vec![0; 960 * 540 * 4];
         for n in 0..frame_count {
-            let time = std::time::Duration::from_secs_f64(n as f64 / grid::FPS as f64);
-            grid::render(&mut raster, &mut pixels, 960, 540, time);
+            let time = std::time::Duration::from_secs_f64(n as f64 / one_way_out::FPS as f64);
+            one_way_out::render(&mut pixels, 960, 540, time);
         }
-        println!("frames={frame_count} pixels=960x540 effect=grid backend=rust");
+        println!("frames={frame_count} pixels=960x540 effect=one-way-out backend=rust");
         return Ok(0);
     }
     let mut animation = Animation::new(input, options, cols, rows)?;
