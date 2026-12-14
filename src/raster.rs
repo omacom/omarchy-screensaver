@@ -57,6 +57,49 @@ impl Rasterizer {
         })
     }
 
+    /// Draw a centred caption using the same font and glyph cache as the text effects.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn label(
+        &mut self,
+        pixels: &mut [[u8; 4]],
+        width: usize,
+        x: i32,
+        y: i32,
+        text: &str,
+        size: i32,
+        color: u32,
+    ) {
+        let ink = color.to_le_bytes();
+        let height = pixels.len() / width;
+        let advance = self.font.metrics('M', size as f32).advance_width;
+        let origin = x as f32 - advance * text.chars().count() as f32 / 2.;
+        for (i, ch) in text.chars().enumerate() {
+            let glyph = self.glyphs.entry((ch, size)).or_insert_with(|| {
+                let (metrics, coverage) = self.font.rasterize(ch, size as f32);
+                Glyph { metrics, coverage }
+            });
+            let left = (origin + i as f32 * advance).round() as i32 + glyph.metrics.xmin;
+            let top = y + size / 3 - glyph.metrics.ymin - glyph.metrics.height as i32;
+            for row in 0..glyph.metrics.height {
+                let yy = (top + row as i32) as usize;
+                if yy >= height {
+                    continue;
+                }
+                for col in 0..glyph.metrics.width {
+                    let xx = (left + col as i32) as usize;
+                    if xx >= width {
+                        continue;
+                    }
+                    let a = glyph.coverage[row * glyph.metrics.width + col] as u16;
+                    let pixel = &mut pixels[yy * width + xx];
+                    for k in 0..3 {
+                        pixel[k] = ((pixel[k] as u16 * (255 - a) + ink[k] as u16 * a) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn grid_size(&self, width: i32, height: i32, scale: i32) -> (i32, i32) {
         let scale = scale.max(1);
         (
@@ -206,7 +249,7 @@ impl Rasterizer {
                     );
                     continue;
                 }
-                let key = (cell.ch, scale);
+                let key = (cell.ch, FONT_PX as i32 * scale);
                 let font = &self.font;
                 let glyph = self.glyphs.entry(key).or_insert_with(|| {
                     let (metrics, coverage) = font.rasterize(cell.ch, FONT_PX * scale as f32);

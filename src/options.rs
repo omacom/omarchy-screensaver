@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 #[derive(Clone, Debug)]
 pub struct Options {
     pub force: bool,
+    pub random_effect: bool,
     pub headless: bool,
     pub input_path: Option<PathBuf>,
     pub effect: Option<String>,
@@ -27,6 +28,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             force: false,
+            random_effect: false,
             headless: false,
             input_path: None,
             effect: None,
@@ -44,6 +46,28 @@ impl Default for Options {
             include_effects: Vec::new(),
             exclude_effects: Vec::new(),
         }
+    }
+}
+
+impl Options {
+    pub fn uses_grid(&self, input: &str) -> bool {
+        if let Some(effect) = &self.effect {
+            return effect == "grid";
+        }
+        !self.random_effect
+            && !self.headless
+            && self.input_path.is_none()
+            && self.include_effects.is_empty()
+            && self.exclude_effects.is_empty()
+            && self.seed.is_none()
+            && self.canvas_width == 0
+            && self.canvas_height == 0
+            && self.anchor_canvas == "c"
+            && self.anchor_text == "c"
+            && self.cols == 0
+            && self.rows == 0
+            && (input.trim_end() == crate::grid::LOGO.trim_end()
+                || input.trim_end() == include_str!("../assets/screensaver.txt").trim_end())
     }
 }
 
@@ -83,7 +107,10 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
             "-h" | "--help" => return Ok(None),
             "-i" | "--input" | "--input-file" => out.input_path = Some(take("--input")?.into()),
             "--effect" => out.effect = Some(take("--effect")?),
-            "-R" | "--random-effect" | "--random" => out.effect = None,
+            "-R" | "--random-effect" | "--random" => {
+                out.effect = None;
+                out.random_effect = true;
+            }
             "--include-effects" => out.include_effects = split_list(&take("--include-effects")?),
             "--exclude-effects" => out.exclude_effects = split_list(&take("--exclude-effects")?),
             "--canvas-width" => out.canvas_width = int("--canvas-width", take("--canvas-width")?)?,
@@ -158,8 +185,8 @@ Frames are committed only after content invalidation and compositor readiness.
   force, --force          launch even if screensaver toggle is off
   -h, --help              show this help
   -i, --input PATH        input text (also --input-file)
-  --effect NAME           pin one effect (still loops it)
-  -R, --random-effect     pick a random effect (default)
+  --effect NAME           loop grid or a named ttfx effect
+  -R, --random-effect     pick a random ttfx effect
   --include-effects LIST  limit random pick (comma-separated)
   --exclude-effects LIST  skip these when random
   --canvas-width N        0 = output width
@@ -174,6 +201,7 @@ Frames are committed only after content invalidation and compositor readiness.
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)
 
+Grid runs by default with stock branding. Custom text uses ttfx.
 Input file default: ~/.config/omarchy/branding/screensaver.txt
 then the bundled assets/screensaver.txt.
 "#
@@ -185,13 +213,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grid_respects_branding_and_text_options() {
+        let stock = crate::grid::LOGO;
+        let uses_grid = |args: &[&str], text: &str| {
+            parse_from(args.iter().map(|s| s.to_string()))
+                .unwrap()
+                .unwrap()
+                .uses_grid(text)
+        };
+        assert!(uses_grid(&[], stock));
+        assert!(uses_grid(&["force"], stock.trim_end()));
+        assert!(uses_grid(&[], include_str!("../assets/screensaver.txt")));
+        assert!(!uses_grid(&[], "Back in five"));
+        assert!(uses_grid(&["--effect=grid"], "Back in five"));
+        for args in [
+            vec!["--input", "file"],
+            vec!["--effect=print"],
+            vec!["-R"],
+            vec!["--seed=42"],
+            vec!["--include-effects=print"],
+            vec!["--exclude-effects=print"],
+            vec!["--headless"],
+            vec!["--effect=grid", "--random"],
+        ] {
+            assert!(!uses_grid(&args, stock), "{args:?}");
+        }
+    }
+
+    #[test]
     fn parses_force_and_effect() {
-        let options = parse_from([
-            "force".into(),
-            "--effect=print".into(),
-        ])
-        .unwrap()
-        .expect("unexpected help");
+        let options = parse_from(["force".into(), "--effect=print".into()])
+            .unwrap()
+            .expect("unexpected help");
         assert!(options.force);
         assert_eq!(options.effect.as_deref(), Some("print"));
     }
