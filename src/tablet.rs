@@ -62,7 +62,7 @@ impl Dispatch2<ZwpTabletSeatV2, App> for TabletData {
     ]);
 }
 
-// A hovering pen also moves the pointer, so only what the pointer does not report is handled here.
+// Some compositors move the pointer with the pen only for clients that do not listen for tablets.
 impl Dispatch2<ZwpTabletToolV2, App> for TabletData {
     fn event(
         &self,
@@ -75,6 +75,13 @@ impl Dispatch2<ZwpTabletToolV2, App> for TabletData {
         use zwp_tablet_tool_v2::{ButtonState, Event};
         let id = tool.id();
         match event {
+            Event::ProximityIn { .. } => app.last_pen = None,
+            Event::Motion { x, y } => {
+                if app.last_pen.is_some_and(|previous| previous != (x, y)) {
+                    app.dismissal.wake(Instant::now());
+                }
+                app.last_pen = Some((x, y));
+            }
             Event::Down { .. } => app.dismissal.press(Held::PenTip(id), Instant::now()),
             Event::Up => app.dismissal.release(&Held::PenTip(id)),
             Event::Button { button, state, .. } => {

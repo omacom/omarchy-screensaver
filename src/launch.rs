@@ -4,6 +4,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread::{self, JoinHandle},
 };
 
 use fs2::FileExt;
@@ -96,18 +97,29 @@ pub fn quiet_walker() {
     }
 }
 
-pub struct CursorGuard;
+pub struct CursorGuard {
+    restoring: Option<JoinHandle<()>>,
+}
 
 impl CursorGuard {
     pub fn hide() -> Self {
         set_cursor(true);
-        Self
+        Self { restoring: None }
+    }
+
+    /// Restores without waiting for hyprctl, as the overlay still owns input when this is called.
+    pub fn restore(&mut self) {
+        self.restoring
+            .get_or_insert_with(|| thread::spawn(|| set_cursor(false)));
     }
 }
 
 impl Drop for CursorGuard {
     fn drop(&mut self) {
-        set_cursor(false);
+        self.restore();
+        if let Some(restoring) = self.restoring.take() {
+            let _ = restoring.join();
+        }
     }
 }
 

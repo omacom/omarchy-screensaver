@@ -75,6 +75,7 @@ struct OutputSurface {
     rendered_cells: Vec<Cell>,
     rendered_grid: (i32, i32),
     opaque_region: Option<(i32, i32)>,
+    hidden: bool,
 }
 
 impl OutputSurface {
@@ -99,8 +100,7 @@ pub struct App {
     tablet_seat: Option<ZwpTabletSeatV2>,
     last_pointer: Option<(f64, f64)>,
     pub(crate) dismissal: Dismissal,
-    hidden: bool,
-    cursor: Option<CursorGuard>,
+    pub(crate) last_pen: Option<(f64, f64)>,
     rasterizer: Rasterizer,
     animation: Option<Animation>,
     input: String,
@@ -125,7 +125,7 @@ pub fn run(
     input: String,
     options: Options,
     terminated: Arc<AtomicBool>,
-    cursor: CursorGuard,
+    cursor: &mut CursorGuard,
 ) -> Result<()> {
     let connection = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, event_queue) =
@@ -157,8 +157,7 @@ pub fn run(
         tablet_seat: None,
         last_pointer: None,
         dismissal: Dismissal::default(),
-        hidden: false,
-        cursor: Some(cursor),
+        last_pen: None,
         rasterizer: Rasterizer::load()?,
         animation: None,
         input,
@@ -185,6 +184,9 @@ pub fn run(
             .dispatch(timeout, &mut app)
             .context("dispatching Wayland events")?;
         app.tick(&qh);
+        if app.dismissal.woken() {
+            cursor.restore();
+        }
         if let Some(error) = app.failure.take() {
             return Err(error);
         }
@@ -224,13 +226,14 @@ impl App {
             rendered_cells: Vec::new(),
             rendered_grid: (0, 0),
             opaque_region: None,
+            hidden: false,
         });
     }
 
     /// Shows the desktop at once while the overlay stays mapped to absorb the rest of the waking input.
     fn hide(&mut self) -> Result<()> {
         for surface in &mut self.surfaces {
-            if !surface.configured {
+            if !surface.configured || surface.hidden {
                 continue;
             }
             let width = surface.width * surface.scale;
@@ -248,6 +251,7 @@ impl App {
             wl_surface.damage_buffer(0, 0, width, height);
             surface.layer.commit();
             surface.buffer = Some(buffer);
+            surface.hidden = true;
         }
         Ok(())
     }
@@ -255,14 +259,9 @@ impl App {
     fn tick(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         if self.dismissal.woken() {
-            if !self.hidden {
-                self.hidden = true;
-                if let Err(error) = self.hide() {
-                    self.failure = Some(error);
-                }
-            } else {
-                // A tick later, so the wait for hyprctl does not hold back the transparent frame.
-                self.cursor.take();
+            // Every tick, as a display can appear or change size while the input is absorbed.
+            if let Err(error) = self.hide() {
+                self.failure = Some(error);
             }
             self.exit = self.dismissal.finished(now);
             return;
@@ -547,6 +546,7 @@ impl CompositorHandler for App {
             output.layer.wl_surface().set_buffer_scale(output.scale);
             output.buffer = None;
             output.rendered_cells.clear();
+            output.hidden = false;
             output.dirty = true;
         }
         if let Err(error) = self.ensure_animation() {
@@ -647,6 +647,7 @@ impl LayerShellHandler for App {
         surface.height = NonZeroU32::new(configure.new_size.1)
             .map_or(surface.height.max(1), |value| value.get() as i32);
         surface.configured = true;
+        surface.hidden = false;
         surface.dirty = true;
         surface.frame_ready = true;
         if let Err(error) = self.ensure_animation() {
