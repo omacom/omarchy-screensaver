@@ -1,6 +1,6 @@
 # omarchy-screensaver
 
-The [Omarchy](https://omarchy.org) screensaver: a native Wayland overlay on every display that animates your branding text with [ttfx](https://github.com/omacom/ttfx) effects. A key press, click, scroll or mouse movement dismisses it.
+The [Omarchy](https://omarchy.org) screensaver: a native Wayland overlay on every display that animates your branding text with [ttfx](https://github.com/omacom/ttfx) effects. A key press, click, scroll, touch, pen or mouse movement dismisses it, without reaching the window underneath.
 
 ## In Omarchy
 
@@ -10,7 +10,8 @@ Omarchy installs it as the `omarchy-screensaver` package, at `/usr/lib/omarchy-s
 - stays off while the `screensaver-off` toggle is set (`omarchy toggle screensaver`), or while the session is locked
 - maps one layer surface per display under the namespace `org.omarchy.screensaver`, which is how Omarchy's tools find it
 - runs one instance at a time, and on Hyprland hides the cursor while it is up and restores it when it exits
-- appears and disappears at once, exiting on input, `SIGTERM`, `SIGINT`, `SIGHUP` or `SIGQUIT`
+- appears and disappears at once, on input, `SIGTERM`, `SIGINT`, `SIGHUP` or `SIGQUIT`
+- absorbs the rest of the input that dismissed it: it stays mapped but invisible for half a second, and until every key, button, finger and pen is up and scrolling has stopped, for 5 seconds at most
 
 ## Options
 

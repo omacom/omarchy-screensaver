@@ -16,13 +16,20 @@ use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_registry,
     output::{OutputHandler, OutputState},
-    reexports::{calloop::EventLoop, calloop_wayland_source::WaylandSource},
+    reexports::{
+        calloop::EventLoop,
+        calloop_wayland_source::WaylandSource,
+        protocols::wp::tablet::zv2::client::{
+            zwp_tablet_manager_v2::ZwpTabletManagerV2, zwp_tablet_seat_v2::ZwpTabletSeatV2,
+        },
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
+        touch::TouchHandler,
     },
     shell::{
         WaylandSurface,
@@ -39,29 +46,20 @@ use smithay_client_toolkit::{
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
 };
 
 use crate::{
+    dismiss::{Dismissal, Held},
     engine::{Animation, FRAME_RATE},
+    launch::CursorGuard,
     options::Options,
     raster::{Damage, Rasterizer},
+    tablet::TabletData,
     vt::Cell,
 };
 
 const NAMESPACE: &str = "org.omarchy.screensaver";
-
-#[derive(Clone, Copy)]
-enum KeyboardTransition {
-    FocusLeft,
-    KeyPressed,
-}
-
-impl KeyboardTransition {
-    const fn dismisses(self) -> bool {
-        matches!(self, Self::KeyPressed)
-    }
-}
 
 struct OutputSurface {
     output: wl_output::WlOutput,
@@ -85,7 +83,7 @@ impl OutputSurface {
     }
 }
 
-struct App {
+pub struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
@@ -96,7 +94,13 @@ struct App {
     surfaces: Vec<OutputSurface>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
+    tablet_manager: Option<ZwpTabletManagerV2>,
+    tablet_seat: Option<ZwpTabletSeatV2>,
     last_pointer: Option<(f64, f64)>,
+    pub(crate) dismissal: Dismissal,
+    hidden: bool,
+    cursor: Option<CursorGuard>,
     rasterizer: Rasterizer,
     animation: Option<Animation>,
     input: String,
@@ -117,7 +121,12 @@ pub fn termination_flag() -> Result<Arc<AtomicBool>> {
     Ok(terminated)
 }
 
-pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Result<()> {
+pub fn run(
+    input: String,
+    options: Options,
+    terminated: Arc<AtomicBool>,
+    cursor: CursorGuard,
+) -> Result<()> {
     let connection = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, event_queue) =
         registry_queue_init(&connection).context("reading Wayland globals")?;
@@ -143,7 +152,13 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         surfaces: Vec::new(),
         keyboard: None,
         pointer: None,
+        touch: None,
+        tablet_manager: globals.bind(&qh, 1..=1, TabletData).ok(),
+        tablet_seat: None,
         last_pointer: None,
+        dismissal: Dismissal::default(),
+        hidden: false,
+        cursor: Some(cursor),
         rasterizer: Rasterizer::load()?,
         animation: None,
         input,
@@ -157,10 +172,15 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
 
     while !app.exit {
         let now = Instant::now();
-        let timeout = app
-            .next_engine_tick
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(8));
+        let poll = Duration::from_millis(8);
+        // The animation stops once dismissed, which leaves its next tick in the past.
+        let timeout = if app.dismissal.woken() {
+            poll
+        } else {
+            app.next_engine_tick
+                .saturating_duration_since(now)
+                .min(poll)
+        };
         event_loop
             .dispatch(timeout, &mut app)
             .context("dispatching Wayland events")?;
@@ -207,20 +227,49 @@ impl App {
         });
     }
 
-    fn keyboard_transition(&mut self, transition: KeyboardTransition) {
-        if transition.dismisses() {
-            self.request_dismiss();
+    /// Shows the desktop at once while the overlay stays mapped to absorb the rest of the waking input.
+    fn hide(&mut self) -> Result<()> {
+        for surface in &mut self.surfaces {
+            if !surface.configured {
+                continue;
+            }
+            let width = surface.width * surface.scale;
+            let height = surface.height * surface.scale;
+            let (buffer, canvas) = self
+                .pool
+                .create_buffer(width, height, width * 4, wl_shm::Format::Argb8888)
+                .context("creating transparent buffer")?;
+            canvas.fill(0);
+            let wl_surface = surface.layer.wl_surface();
+            buffer
+                .attach_to(wl_surface)
+                .context("attaching transparent buffer")?;
+            wl_surface.set_opaque_region(None);
+            wl_surface.damage_buffer(0, 0, width, height);
+            surface.layer.commit();
+            surface.buffer = Some(buffer);
         }
-    }
-
-    fn request_dismiss(&mut self) {
-        self.exit = true;
+        Ok(())
     }
 
     fn tick(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+        if self.dismissal.woken() {
+            if !self.hidden {
+                self.hidden = true;
+                if let Err(error) = self.hide() {
+                    self.failure = Some(error);
+                }
+            } else {
+                // A tick later, so the wait for hyprctl does not hold back the transparent frame.
+                self.cursor.take();
+            }
+            self.exit = self.dismissal.finished(now);
+            return;
+        }
+        // Omarchy's idle service sends SIGTERM on any activity, so once woken the input above decides.
         if self.terminated.load(Ordering::Relaxed) {
-            self.request_dismiss();
+            self.exit = true;
             return;
         }
         if let Err(error) = self.ensure_animation() {
@@ -315,7 +364,7 @@ impl App {
 
     fn present_dirty(&mut self, qh: &QueueHandle<Self>, force: bool) {
         let now = Instant::now();
-        if !force && now < self.next_present {
+        if self.dismissal.woken() || (!force && now < self.next_present) {
             return;
         }
         let Some(animation) = &self.animation else {
@@ -375,7 +424,9 @@ fn present_surface(
         let (buffer, canvas) = pool
             .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
             .context("creating layer buffer")?;
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(
+            rasterizer, surface, canvas, width, height, cells, cols, rows,
+        )?;
         buffer
             .attach_to(surface.layer.wl_surface())
             .context("attaching layer buffer")?;
@@ -385,7 +436,9 @@ fn present_surface(
         let Some(canvas) = pool.canvas(surface.buffer.as_ref().expect("buffer exists")) else {
             return Ok(false);
         };
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(
+            rasterizer, surface, canvas, width, height, cells, cols, rows,
+        )?;
         let Some(damage) = damage else {
             surface.dirty = false;
             return Ok(false);
@@ -447,8 +500,8 @@ fn raster_surface(
     cols: i32,
     rows: i32,
 ) -> Result<Option<Damage>> {
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
+    let can_update_incrementally =
+        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -461,15 +514,7 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
+        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
         Some(Damage {
             x: 0,
             y: 0,
@@ -638,6 +683,17 @@ impl SeatHandler for App {
                 Err(error) => self.failure = Some(anyhow!("creating pointer: {error}")),
             }
         }
+        if capability == Capability::Touch && self.touch.is_none() {
+            match self.seat_state.get_touch(qh, &seat) {
+                Ok(touch) => self.touch = Some(touch),
+                Err(error) => self.failure = Some(anyhow!("creating touch: {error}")),
+            }
+        }
+        if self.tablet_seat.is_none()
+            && let Some(manager) = &self.tablet_manager
+        {
+            self.tablet_seat = Some(manager.get_tablet_seat(&seat, qh, TabletData));
+        }
     }
 
     fn remove_capability(
@@ -649,9 +705,18 @@ impl SeatHandler for App {
     ) {
         if capability == Capability::Keyboard {
             self.keyboard.take();
+            self.dismissal
+                .release_where(|held| matches!(held, Held::Key(_)));
         }
         if capability == Capability::Pointer {
             self.pointer.take();
+            self.dismissal
+                .release_where(|held| matches!(held, Held::Button(_)));
+        }
+        if capability == Capability::Touch {
+            self.touch.take();
+            self.dismissal
+                .release_where(|held| matches!(held, Held::Touch(_)));
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -665,9 +730,12 @@ impl KeyboardHandler for App {
         _: &wl_keyboard::WlKeyboard,
         _: &wl_surface::WlSurface,
         _: u32,
-        _: &[u32],
+        raw: &[u32],
         _: &[Keysym],
     ) {
+        for key in raw {
+            self.dismissal.hold(Held::Key(*key));
+        }
     }
     fn leave(
         &mut self,
@@ -678,7 +746,9 @@ impl KeyboardHandler for App {
         _: u32,
     ) {
         // Hyprland transfers focus between per-output layer surfaces during startup.
-        self.keyboard_transition(KeyboardTransition::FocusLeft);
+        // The surface that gains focus is told which keys are still down.
+        self.dismissal
+            .release_where(|held| matches!(held, Held::Key(_)));
     }
     fn press_key(
         &mut self,
@@ -686,9 +756,10 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
-        self.keyboard_transition(KeyboardTransition::KeyPressed);
+        self.dismissal
+            .press(Held::Key(event.raw_code), Instant::now());
     }
     fn repeat_key(
         &mut self,
@@ -705,8 +776,9 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        self.dismissal.release(&Held::Key(event.raw_code));
     }
     fn update_modifiers(
         &mut self,
@@ -744,20 +816,87 @@ impl PointerHandler for App {
                         .last_pointer
                         .is_some_and(|previous| previous != event.position)
                     {
-                        self.request_dismiss();
+                        self.dismissal.wake(Instant::now());
                     }
                     self.last_pointer = Some(event.position);
                 }
-                PointerEventKind::Press { .. } => self.request_dismiss(),
+                PointerEventKind::Press { button, .. } => {
+                    self.dismissal.press(Held::Button(button), Instant::now());
+                }
+                PointerEventKind::Release { button, .. } => {
+                    self.dismissal.release(&Held::Button(button));
+                }
                 PointerEventKind::Axis {
                     horizontal,
                     vertical,
                     ..
-                } if scrolled(&horizontal) || scrolled(&vertical) => self.request_dismiss(),
+                } if scrolled(&horizontal) || scrolled(&vertical) => {
+                    self.dismissal.scroll(Instant::now());
+                }
                 PointerEventKind::Leave { .. } => self.last_pointer = None,
-                PointerEventKind::Release { .. } | PointerEventKind::Axis { .. } => {}
+                PointerEventKind::Axis { .. } => {}
             }
         }
+    }
+}
+
+impl TouchHandler for App {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        _: wl_surface::WlSurface,
+        id: i32,
+        _: (f64, f64),
+    ) {
+        self.dismissal.press(Held::Touch(id), Instant::now());
+    }
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        id: i32,
+    ) {
+        self.dismissal.release(&Held::Touch(id));
+    }
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: i32,
+        _: (f64, f64),
+    ) {
+    }
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+    fn orientation(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+    ) {
+    }
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.dismissal
+            .release_where(|held| matches!(held, Held::Touch(_)));
     }
 }
 
@@ -783,7 +922,7 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 
 #[cfg(test)]
 mod tests {
-    use super::{AxisScroll, KeyboardTransition, scrolled};
+    use super::{AxisScroll, scrolled};
 
     #[test]
     fn only_a_scroll_with_distance_is_user_activity() {
@@ -800,11 +939,5 @@ mod tests {
             absolute: 4.5,
             ..AxisScroll::default()
         }));
-    }
-
-    #[test]
-    fn output_focus_transfer_is_not_user_activity() {
-        assert!(!KeyboardTransition::FocusLeft.dismisses());
-        assert!(KeyboardTransition::KeyPressed.dismisses());
     }
 }
