@@ -30,6 +30,12 @@ The animation owns one mutable cell vector. The VT parser fills it in place. Eac
 
 A stable change bit from the VT parser rejects completely unchanged engine output without a second full-grid hash. Catch-up simulation retains only the newest VT frame and defers parsing until a surface is ready to present. The overlay appears opaque with its first frame already drawn, and clipped cell glyphs make incremental redraw byte-identical to a full-frame oracle, and a full-surface Wayland opaque region lets the compositor skip blending the desktop underneath. Rasterization occurs only when a surface can immediately attach and commit its buffer.
 
+## Dismissal outlasts the overlay's pixels
+
+Exiting on the first key press or movement hands the rest of the gesture to the window underneath: the key's release, the click after a nudge, the remaining wheel notches. So input makes the overlay transparent at once while it stays mapped, with its keyboard exclusivity and input region intact, until `Dismissal` says the gesture is over. Movement does not extend the wait, and a hard limit keeps a lost release from leaving an invisible overlay in the way.
+
+Compositor keybindings are handled before any client sees the key, so they still run.
+
 ## Signals are part of dismissal
 
-SIGINT, SIGTERM, SIGHUP, and SIGQUIT set an atomic dismissal flag. The normal event loop then exits at once, drops Wayland resources, and restores Hyprland cursor visibility. An abrupt default signal handler would bypass the cursor guard.
+SIGINT, SIGTERM, SIGHUP, and SIGQUIT set an atomic dismissal flag. The normal event loop then dismisses the overlay as input does: transparent at once, mapped until the gesture is over, then it drops Wayland resources and restores Hyprland cursor visibility. Exiting on the signal would leak input. Omarchy's idle service sends SIGTERM on any activity, which can be a pen nearing the screen before it touches, and `omarchy-system-lock` sends it about half a second before the lock screen takes the keyboard. An abrupt default signal handler would bypass the cursor guard.
