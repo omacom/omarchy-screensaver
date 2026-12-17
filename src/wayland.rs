@@ -258,17 +258,17 @@ impl App {
 
     fn tick(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+        // Omarchy's idle service sends SIGTERM on any activity, which can be input the overlay has yet to
+        // see: a pen nearing the screen before it touches. A signal therefore absorbs like input does.
+        if self.terminated.load(Ordering::Relaxed) {
+            self.dismissal.wake(now);
+        }
         if self.dismissal.woken() {
             // Every tick, as a display can appear or change size while the input is absorbed.
             if let Err(error) = self.hide() {
                 self.failure = Some(error);
             }
             self.exit = self.dismissal.finished(now);
-            return;
-        }
-        // Omarchy's idle service sends SIGTERM on any activity, so once woken the input above decides.
-        if self.terminated.load(Ordering::Relaxed) {
-            self.exit = true;
             return;
         }
         if let Err(error) = self.ensure_animation() {

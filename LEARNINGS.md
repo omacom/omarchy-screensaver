@@ -38,4 +38,4 @@ Compositor keybindings are handled before any client sees the key, so they still
 
 ## Signals are part of dismissal
 
-SIGINT, SIGTERM, SIGHUP, and SIGQUIT set an atomic dismissal flag. The normal event loop then exits at once, drops Wayland resources, and restores Hyprland cursor visibility. Omarchy's idle service sends SIGTERM on any activity, including the input that just woke the overlay, so a signal during dismissal does not cut the absorbing short. An abrupt default signal handler would bypass the cursor guard.
+SIGINT, SIGTERM, SIGHUP, and SIGQUIT set an atomic dismissal flag. The normal event loop then dismisses the overlay as input does: transparent at once, mapped until the gesture is over, then it drops Wayland resources and restores Hyprland cursor visibility. Exiting on the signal would leak input. Omarchy's idle service sends SIGTERM on any activity, which can be a pen nearing the screen before it touches, and `omarchy-system-lock` sends it about half a second before the lock screen takes the keyboard. An abrupt default signal handler would bypass the cursor guard.

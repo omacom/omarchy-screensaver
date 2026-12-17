@@ -11,7 +11,7 @@ Omarchy installs it as the `omarchy-screensaver` package, at `/usr/lib/omarchy-s
 - maps one layer surface per display under the namespace `org.omarchy.screensaver`, which is how Omarchy's tools find it
 - runs one instance at a time, and on Hyprland hides the cursor while it is up and restores it when it exits
 - appears and disappears at once, on input, `SIGTERM`, `SIGINT`, `SIGHUP` or `SIGQUIT`
-- absorbs the rest of the input that dismissed it: it stays mapped but invisible for half a second, and until every key, button, finger and pen is up and scrolling has stopped, for 5 seconds at most
+- absorbs the rest of the input that dismissed it, and what follows a signal: it stays mapped but invisible for half a second, and until every key, button, finger and pen is up and scrolling has stopped, for 5 seconds at most
 
 ## Options
 
