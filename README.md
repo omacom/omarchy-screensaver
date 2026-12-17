@@ -42,6 +42,6 @@ To release, bump the version in `Cargo.toml`, run `cargo update -p omarchy-launc
 
 ## Credits
 
-Written by [Tobi Lütke](https://github.com/tobi). Built on [ttfx](https://github.com/omacom/ttfx), [Smithay Client Toolkit](https://github.com/Smithay/client-toolkit) and [fontdue](https://github.com/mooman219/fontdue).
+Written by [Tobi Lütke](https://github.com/tobi). Built on [ttfx](https://github.com/omacom/ttfx), [Smithay Client Toolkit](https://github.com/Smithay/client-toolkit), [skrifa](https://github.com/googlefonts/fontations) and [ab_glyph_rasterizer](https://github.com/alexheretic/ab-glyph).
 
 MIT; see [LICENSE](LICENSE).
