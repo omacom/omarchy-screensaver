@@ -123,6 +123,7 @@ fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<
         options.effect.as_deref(),
         &options.include_effects,
         &options.exclude_effects,
+        &options.colors,
         &mut rng,
     )?;
     let config = terminal_config(options, cols, rows);
@@ -143,8 +144,36 @@ fn effect_names() -> Vec<String> {
         .collect()
 }
 
-fn effect_by_name(name: &str) -> Result<ttfx::effects::EffectCommand> {
-    match Cli::try_parse_from(["ttfx", name]) {
+/// Sets every color option the effect has: gradients and lists get all of `colors`, a single color the first.
+fn color_args(name: &str, colors: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    let Some(first) = colors.first() else {
+        return args;
+    };
+    let command = Cli::command();
+    let Some(effect) = command.find_subcommand(name) else {
+        return args;
+    };
+    for option in effect.get_arguments().filter_map(|arg| arg.get_long()) {
+        if ["gradient-stops", "-colors", "-color-gradient"]
+            .iter()
+            .any(|end| option.ends_with(end))
+        {
+            args.push(format!("--{option}"));
+            args.extend(colors.iter().cloned());
+        } else if option.ends_with("-color") {
+            args.push(format!("--{option}"));
+            args.push(first.clone());
+        }
+    }
+    args
+}
+
+fn effect_by_name(name: &str, colors: &[String]) -> Result<ttfx::effects::EffectCommand> {
+    let args = ["ttfx".to_owned(), name.to_owned()]
+        .into_iter()
+        .chain(color_args(name, colors));
+    match Cli::try_parse_from(args) {
         Ok(Cli {
             effect: Some(effect),
             ..
@@ -158,6 +187,7 @@ fn pick_effect(
     requested: Option<&str>,
     include: &[String],
     exclude: &[String],
+    colors: &[String],
     rng: &mut Rng,
 ) -> Result<(String, ttfx::effects::EffectCommand)> {
     let all = effect_names();
@@ -193,7 +223,8 @@ fn pick_effect(
             name.to_owned()
         }
     };
-    let command = effect_by_name(&name).with_context(|| format!("selecting effect '{name}'"))?;
+    let command =
+        effect_by_name(&name, colors).with_context(|| format!("selecting effect '{name}'"))?;
     Ok((name, command))
 }
 
@@ -220,5 +251,77 @@ fn terminal_config(options: &Options, cols: i32, rows: i32) -> TerminalConfig {
         anchor_canvas: Anchor::parse(&options.anchor_canvas).unwrap_or(Anchor::C),
         anchor_text: Anchor::parse(&options.anchor_text).unwrap_or(Anchor::C),
         ..TerminalConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colors(list: &[&str]) -> Vec<String> {
+        list.iter().map(|color| (*color).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_effect_takes_colors() {
+        for name in effect_names() {
+            for list in [colors(&["ff0000"]), colors(&["ff0000", "00ff00", "0000ff"])] {
+                effect_by_name(&name, &list).unwrap();
+            }
+        }
+    }
+
+    /// An option is a color option when its defaults are colors, so one with a new name fails here.
+    #[test]
+    fn no_color_option_is_missed() {
+        let is_color =
+            |value: &str| value.len() == 6 && value.chars().all(|c| c.is_ascii_hexdigit());
+        for name in effect_names() {
+            let args = color_args(&name, &colors(&["ff0000"]));
+            let command = Cli::command();
+            for arg in command.find_subcommand(&name).unwrap().get_arguments() {
+                let defaults = arg.get_default_values();
+                if !defaults.is_empty() && defaults.iter().all(|v| is_color(&v.to_string_lossy())) {
+                    let option = format!("--{}", arg.get_long().unwrap());
+                    assert!(args.contains(&option), "{name} {option}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_color_is_an_error() {
+        assert!(effect_by_name("wipe", &colors(&["not-a-color"])).is_err());
+    }
+
+    #[test]
+    fn colors_replace_the_effects_own() {
+        let only_red = |name: &str, list: Vec<String>| {
+            let options = Options {
+                effect: Some(name.into()),
+                seed: Some(1),
+                colors: list,
+                ..Options::default()
+            };
+            let mut animation = Animation::new("some text".into(), options, 20, 5).unwrap();
+            let mut drawn = Vec::new();
+            for _ in 0..60 {
+                animation.advance().unwrap();
+                drawn.extend(
+                    animation
+                        .cells()
+                        .iter()
+                        .filter(|cell| cell.ch != ' ')
+                        .copied(),
+                );
+            }
+            assert!(!drawn.is_empty());
+            drawn.iter().all(|cell| cell.fg[1..] == [0, 0])
+        };
+        // One with a gradient, one with a list, one with single colors.
+        for name in ["wipe", "rain", "matrix"] {
+            assert!(only_red(name, colors(&["ff0000"])), "{name}");
+            assert!(!only_red(name, Vec::new()), "{name}");
+        }
     }
 }
