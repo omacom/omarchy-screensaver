@@ -22,6 +22,7 @@ omarchy-launch-screensaver [force] [options]
 - `--input PATH`: draw this file instead of the branding text
 - `--effect NAME`: pin one effect instead of picking at random; the names are ttfx's effects (`ttfx --help`)
 - `--include-effects LIST`, `--exclude-effects LIST`: narrow the random pick
+- `--colors LIST`: draw every effect in these hex colors instead of its own, such as `--colors 7aa2f7,bb9af7,c0caf5`; gradients use the whole list, single colors the first
 - `--seed N`: repeat the same effect and animation
 - `--headless --frames N --cols N --rows N`: render without a display, for tests
 

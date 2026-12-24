@@ -21,6 +21,7 @@ pub struct Options {
     pub seed: Option<u64>,
     pub include_effects: Vec<String>,
     pub exclude_effects: Vec<String>,
+    pub colors: Vec<String>,
 }
 
 impl Default for Options {
@@ -43,6 +44,7 @@ impl Default for Options {
             seed: None,
             include_effects: Vec::new(),
             exclude_effects: Vec::new(),
+            colors: Vec::new(),
         }
     }
 }
@@ -86,6 +88,7 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
             "-R" | "--random-effect" | "--random" => out.effect = None,
             "--include-effects" => out.include_effects = split_list(&take("--include-effects")?),
             "--exclude-effects" => out.exclude_effects = split_list(&take("--exclude-effects")?),
+            "--colors" => out.colors = split_list(&take("--colors")?),
             "--canvas-width" => out.canvas_width = int("--canvas-width", take("--canvas-width")?)?,
             "--canvas-height" => {
                 out.canvas_height = int("--canvas-height", take("--canvas-height")?)?
@@ -162,6 +165,7 @@ Frames are committed only after content invalidation and compositor readiness.
   -R, --random-effect     pick a random effect (default)
   --include-effects LIST  limit random pick (comma-separated)
   --exclude-effects LIST  skip these when random
+  --colors LIST           hex colors for every effect, e.g. a theme's
   --canvas-width N        0 = output width
   --canvas-height N       0 = output height
   --reuse-canvas          keep canvas between frames (default on)
