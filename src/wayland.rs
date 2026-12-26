@@ -45,7 +45,7 @@ use wayland_client::{
 use crate::{
     engine::{Animation, FRAME_RATE},
     options::Options,
-    raster::{Damage, Rasterizer},
+    raster::{Damage, FrameGeometry, Rasterizer},
     vt::Cell,
 };
 
@@ -63,6 +63,29 @@ impl KeyboardTransition {
     }
 }
 
+struct RenderedBuffer {
+    buffer: Buffer,
+    cells: Vec<Cell>,
+    grid: (i32, i32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BufferChoice {
+    Front,
+    Spare,
+    Busy,
+}
+
+fn choose_buffer(front_ready: Option<bool>, spare_ready: Option<bool>) -> BufferChoice {
+    match front_ready {
+        None | Some(true) => BufferChoice::Front,
+        Some(false) => match spare_ready {
+            None | Some(true) => BufferChoice::Spare,
+            Some(false) => BufferChoice::Busy,
+        },
+    }
+}
+
 struct OutputSurface {
     output: wl_output::WlOutput,
     layer: LayerSurface,
@@ -72,10 +95,9 @@ struct OutputSurface {
     configured: bool,
     dirty: bool,
     frame_ready: bool,
-    buffer: Option<Buffer>,
+    // Slot 0 holds the last commit. Allocate slot 1 only if the compositor retains slot 0.
+    buffers: [Option<RenderedBuffer>; 2],
     buffer_size: (i32, i32),
-    rendered_cells: Vec<Cell>,
-    rendered_grid: (i32, i32),
     opaque_region: Option<(i32, i32)>,
 }
 
@@ -102,7 +124,6 @@ struct App {
     input: String,
     options: Options,
     next_engine_tick: Instant,
-    next_present: Instant,
     terminated: Arc<AtomicBool>,
     exit: bool,
     failure: Option<anyhow::Error>,
@@ -149,7 +170,6 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         input,
         options,
         next_engine_tick: now,
-        next_present: now,
         terminated,
         exit: false,
         failure: None,
@@ -160,7 +180,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         let timeout = app
             .next_engine_tick
             .saturating_duration_since(now)
-            .min(Duration::from_millis(8));
+            .min(Duration::from_millis(16));
         event_loop
             .dispatch(timeout, &mut app)
             .context("dispatching Wayland events")?;
@@ -199,10 +219,8 @@ impl App {
             configured: false,
             dirty: true,
             frame_ready: true,
-            buffer: None,
+            buffers: [None, None],
             buffer_size: (0, 0),
-            rendered_cells: Vec::new(),
-            rendered_grid: (0, 0),
             opaque_region: None,
         });
     }
@@ -244,11 +262,10 @@ impl App {
         if catchup == 8 && now >= self.next_engine_tick {
             self.next_engine_tick = now + frame_duration;
         }
-        let presentation_ready = now >= self.next_present
-            && self
-                .surfaces
-                .iter()
-                .any(|surface| surface.configured && surface.frame_ready);
+        let presentation_ready = self
+            .surfaces
+            .iter()
+            .any(|surface| surface.configured && surface.frame_ready);
         let changed = if presentation_ready {
             match self
                 .animation
@@ -271,7 +288,7 @@ impl App {
                 surface.dirty = true;
             }
         }
-        self.present_dirty(qh, false);
+        self.present_dirty(qh);
     }
 
     fn ensure_animation(&mut self) -> Result<()> {
@@ -313,21 +330,16 @@ impl App {
         Ok(())
     }
 
-    fn present_dirty(&mut self, qh: &QueueHandle<Self>, force: bool) {
-        let now = Instant::now();
-        if !force && now < self.next_present {
-            return;
-        }
+    fn present_dirty(&mut self, qh: &QueueHandle<Self>) {
         let Some(animation) = &self.animation else {
             return;
         };
         let (cells, cols, rows) = (animation.cells(), animation.cols(), animation.rows());
-        let mut committed = false;
         for surface in &mut self.surfaces {
             if !surface.configured || !surface.dirty || !surface.frame_ready {
                 continue;
             }
-            match present_surface(
+            if let Err(error) = present_surface(
                 &self.compositor,
                 &mut self.pool,
                 &mut self.rasterizer,
@@ -337,16 +349,10 @@ impl App {
                 cols,
                 rows,
             ) {
-                Ok(did_commit) => committed |= did_commit,
-                Err(error) => {
-                    self.failure = Some(error);
-                    self.exit = true;
-                    return;
-                }
+                self.failure = Some(error);
+                self.exit = true;
+                return;
             }
-        }
-        if committed {
-            self.next_present = now + Duration::from_secs_f64(1.0 / FRAME_RATE as f64);
         }
     }
 }
@@ -361,52 +367,79 @@ fn present_surface(
     cells: &[Cell],
     cols: i32,
     rows: i32,
-) -> Result<bool> {
+) -> Result<()> {
     let width = surface.width * surface.scale;
     let height = surface.height * surface.scale;
     let stride = width * 4;
     if surface.buffer_size != (width, height) {
-        surface.buffer = None;
+        surface.buffers = [None, None];
         surface.buffer_size = (width, height);
-        surface.rendered_cells.clear();
     }
 
-    let damage = if surface.buffer.is_none() {
-        let (buffer, canvas) = pool
-            .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
-            .context("creating layer buffer")?;
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
-        buffer
-            .attach_to(surface.layer.wl_surface())
-            .context("attaching layer buffer")?;
-        surface.buffer = Some(buffer);
-        damage
-    } else {
-        let Some(canvas) = pool.canvas(surface.buffer.as_ref().expect("buffer exists")) else {
-            return Ok(false);
-        };
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
-        let Some(damage) = damage else {
-            surface.dirty = false;
-            return Ok(false);
-        };
-        surface
-            .buffer
-            .as_ref()
-            .expect("buffer exists")
-            .attach_to(surface.layer.wl_surface())
-            .context("attaching layer buffer")?;
-        Some(damage)
+    let front_ready = surface.buffers[0]
+        .as_ref()
+        .map(|frame| pool.canvas(&frame.buffer).is_some());
+    let spare_ready = surface.buffers[1]
+        .as_ref()
+        .map(|frame| pool.canvas(&frame.buffer).is_some());
+    let choice = choose_buffer(front_ready, spare_ready);
+    if choice == BufferChoice::Busy {
+        return Ok(());
+    }
+
+    let [front, spare] = &mut surface.buffers;
+    let (slot, displayed) = match choice {
+        BufferChoice::Front => (front, None),
+        BufferChoice::Spare => (spare, front.as_ref()),
+        BufferChoice::Busy => unreachable!(),
     };
-    let Some(damage) = damage else {
+    if displayed.is_some_and(|frame| frame.grid == (cols, rows) && frame.cells == cells) {
         surface.dirty = false;
-        return Ok(false);
+        return Ok(());
+    }
+
+    let (frame, canvas) = match slot {
+        Some(frame) => {
+            let canvas = pool
+                .canvas(&frame.buffer)
+                .expect("selected buffer slot was just verified ready");
+            (frame, canvas)
+        }
+        None => {
+            let (buffer, canvas) = pool
+                .create_buffer(width, height, stride, wl_shm::Format::Xrgb8888)
+                .context("creating layer buffer")?;
+            let frame = slot.insert(RenderedBuffer {
+                buffer,
+                cells: Vec::new(),
+                grid: (0, 0),
+            });
+            (frame, canvas)
+        }
     };
+    let geometry = FrameGeometry {
+        buffer_size: (width, height),
+        grid: (cols, rows),
+        scale: surface.scale,
+    };
+    let damage = frame.render(rasterizer, canvas, geometry, cells, displayed)?;
+    if damage.is_empty() {
+        surface.dirty = false;
+        return Ok(());
+    }
+
+    let wl_surface = surface.layer.wl_surface();
+    frame
+        .buffer
+        .attach_to(wl_surface)
+        .context("attaching layer buffer")?;
+    for rect in damage {
+        wl_surface.damage_buffer(rect.x, rect.y, rect.width, rect.height);
+    }
+    if choice == BufferChoice::Spare {
+        surface.buffers.swap(0, 1);
+    }
     update_opaque_region(compositor, surface)?;
-    surface
-        .layer
-        .wl_surface()
-        .damage_buffer(damage.x, damage.y, damage.width, damage.height);
     surface
         .layer
         .wl_surface()
@@ -414,7 +447,7 @@ fn present_surface(
     surface.layer.commit();
     surface.dirty = false;
     surface.frame_ready = false;
-    Ok(true)
+    Ok(())
 }
 
 fn update_opaque_region(compositor: &CompositorState, surface: &mut OutputSurface) -> Result<()> {
@@ -436,53 +469,34 @@ fn update_opaque_region(compositor: &CompositorState, surface: &mut OutputSurfac
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn raster_surface(
-    rasterizer: &mut Rasterizer,
-    surface: &mut OutputSurface,
-    pixels: &mut [u8],
-    width: i32,
-    height: i32,
-    cells: &[Cell],
-    cols: i32,
-    rows: i32,
-) -> Result<Option<Damage>> {
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
-    let damage = if can_update_incrementally {
-        rasterizer.render_delta(
-            pixels,
-            width,
-            height,
-            cells,
-            &surface.rendered_cells,
-            cols,
-            rows,
-            surface.scale,
-        )?
-    } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
-        Some(Damage {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        })
-    };
-    if damage.is_some() {
-        surface.rendered_cells.resize(cells.len(), Cell::default());
-        surface.rendered_cells.copy_from_slice(cells);
-        surface.rendered_grid = (cols, rows);
+impl RenderedBuffer {
+    fn render<'a>(
+        &mut self,
+        rasterizer: &'a mut Rasterizer,
+        pixels: &mut [u8],
+        geometry: FrameGeometry,
+        cells: &[Cell],
+        displayed: Option<&Self>,
+    ) -> Result<&'a [Damage]> {
+        let can_update_incrementally =
+            self.grid == geometry.grid && displayed.is_none_or(|front| front.grid == geometry.grid);
+        let damage = if can_update_incrementally {
+            rasterizer.render_buffer_delta(
+                pixels,
+                geometry,
+                cells,
+                &self.cells,
+                displayed.map(|front| front.cells.as_slice()),
+            )?
+        } else {
+            rasterizer.render_full(pixels, geometry, cells)?
+        };
+        if !damage.is_empty() {
+            cells.clone_into(&mut self.cells);
+            self.grid = geometry.grid;
+        }
+        Ok(damage)
     }
-    Ok(damage)
 }
 
 impl CompositorHandler for App {
@@ -500,15 +514,14 @@ impl CompositorHandler for App {
         {
             output.scale = factor.max(1);
             output.layer.wl_surface().set_buffer_scale(output.scale);
-            output.buffer = None;
-            output.rendered_cells.clear();
+            output.buffers = [None, None];
             output.dirty = true;
         }
         if let Err(error) = self.ensure_animation() {
             self.failure = Some(error);
             self.exit = true;
         } else {
-            self.present_dirty(qh, true);
+            self.present_dirty(qh);
         }
     }
 
@@ -524,7 +537,7 @@ impl CompositorHandler for App {
     fn frame(
         &mut self,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
@@ -535,7 +548,6 @@ impl CompositorHandler for App {
         {
             output.frame_ready = true;
         }
-        self.present_dirty(qh, false);
     }
 
     fn surface_enter(
@@ -608,7 +620,7 @@ impl LayerShellHandler for App {
             self.failure = Some(error);
             self.exit = true;
         } else {
-            self.present_dirty(qh, true);
+            self.present_dirty(qh);
         }
     }
 }
@@ -783,7 +795,7 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 
 #[cfg(test)]
 mod tests {
-    use super::{AxisScroll, KeyboardTransition, scrolled};
+    use super::{AxisScroll, BufferChoice, KeyboardTransition, choose_buffer, scrolled};
 
     #[test]
     fn only_a_scroll_with_distance_is_user_activity() {
@@ -806,5 +818,15 @@ mod tests {
     fn output_focus_transfer_is_not_user_activity() {
         assert!(!KeyboardTransition::FocusLeft.dismisses());
         assert!(KeyboardTransition::KeyPressed.dismisses());
+    }
+
+    #[test]
+    fn buffer_selection_reuses_released_front_and_falls_back_to_spare() {
+        assert_eq!(choose_buffer(None, None), BufferChoice::Front);
+        assert_eq!(choose_buffer(Some(true), None), BufferChoice::Front);
+        assert_eq!(choose_buffer(Some(true), Some(true)), BufferChoice::Front);
+        assert_eq!(choose_buffer(Some(false), None), BufferChoice::Spare);
+        assert_eq!(choose_buffer(Some(false), Some(true)), BufferChoice::Spare);
+        assert_eq!(choose_buffer(Some(false), Some(false)), BufferChoice::Busy);
     }
 }
