@@ -20,9 +20,17 @@ pub struct Damage {
     pub height: i32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FrameGeometry {
+    pub buffer_size: (i32, i32),
+    pub grid: (i32, i32),
+    pub scale: i32,
+}
+
 pub struct Rasterizer {
     font: Font,
     glyphs: HashMap<(char, i32), Glyph>,
+    damage: Vec<Damage>,
     cell_width: i32,
     cell_height: i32,
     ascent: i32,
@@ -51,6 +59,7 @@ impl Rasterizer {
         Ok(Self {
             font,
             glyphs: HashMap::new(),
+            damage: Vec::new(),
             cell_width,
             cell_height,
             ascent,
@@ -78,10 +87,53 @@ impl Rasterizer {
     ) -> Result<()> {
         validate_target(pixels, width, height, cells, cols, rows)?;
         fill_rect(pixels, width, height, 0, 0, width, height, [0; 3], 255);
-        self.draw_region(
-            pixels, width, height, cells, cols, rows, 255, scale, 0, cols, 0, rows,
-        );
+        let scale = scale.max(1);
+        let cell_width = self.cell_width * scale;
+        let cell_height = self.cell_height * scale;
+        let origin_x = (width - cols * cell_width) / 2;
+        let origin_y = (height - rows * cell_height) / 2;
+        for row in 0..rows {
+            let y = origin_y + row * cell_height;
+            let row_offset = row as usize * cols as usize;
+            for col in 0..cols {
+                let x = origin_x + col * cell_width;
+                let cell = cells[row_offset + col as usize];
+                self.draw_cell(
+                    pixels,
+                    width,
+                    height,
+                    x,
+                    y,
+                    cell_width,
+                    cell_height,
+                    scale,
+                    cell,
+                    false,
+                );
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn render_full(
+        &mut self,
+        pixels: &mut [u8],
+        geometry: FrameGeometry,
+        cells: &[Cell],
+    ) -> Result<&[Damage]> {
+        let (width, height) = geometry.buffer_size;
+        let (cols, rows) = geometry.grid;
+        self.render(pixels, width, height, cells, cols, rows, geometry.scale)?;
+        self.damage.clear();
+        if width > 0 && height > 0 {
+            self.damage.push(Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            });
+        }
+        Ok(&self.damage)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -95,145 +147,184 @@ impl Rasterizer {
         cols: i32,
         rows: i32,
         scale: i32,
-    ) -> Result<Option<Damage>> {
+    ) -> Result<&[Damage]> {
+        let geometry = FrameGeometry {
+            buffer_size: (width, height),
+            grid: (cols, rows),
+            scale,
+        };
+        self.render_buffer_delta(pixels, geometry, cells, previous, None)
+    }
+
+    pub(crate) fn render_buffer_delta(
+        &mut self,
+        pixels: &mut [u8],
+        geometry: FrameGeometry,
+        cells: &[Cell],
+        buffer_cells: &[Cell],
+        displayed: Option<&[Cell]>,
+    ) -> Result<&[Damage]> {
+        let FrameGeometry {
+            buffer_size: (width, height),
+            grid: (cols, rows),
+            scale,
+        } = geometry;
         validate_target(pixels, width, height, cells, cols, rows)?;
         let count = cols.max(0) as usize * rows.max(0) as usize;
-        if previous.len() < count {
+        if buffer_cells.len() < count {
             return Err(anyhow!("previous cell buffer is smaller than the frame"));
         }
-        let (mut min_col, mut min_row) = (cols, rows);
-        let (mut max_col, mut max_row) = (-1, -1);
-        for row in 0..rows {
-            for col in 0..cols {
-                let index = row as usize * cols as usize + col as usize;
-                if cells[index] != previous[index] {
-                    min_col = min_col.min(col);
-                    min_row = min_row.min(row);
-                    max_col = max_col.max(col);
-                    max_row = max_row.max(row);
-                }
-            }
+        if displayed.is_some_and(|frame| frame.len() < count) {
+            return Err(anyhow!("displayed cell buffer is smaller than the frame"));
         }
-        if max_col < 0 {
-            return Ok(None);
-        }
-        // Glyphs are clipped to their terminal cell, so the changed-cell
-        // bounding box is sufficient and exactly reproducible.
-        let col_start = min_col;
-        let col_end = max_col + 1;
-        let row_start = min_row;
-        let row_end = max_row + 1;
+
+        // Glyphs are clipped to their terminal cell, so only changed cells need repainting
+        // and tight per-row runs describe the exact damaged region.
+        self.damage.clear();
         let scale = scale.max(1);
         let cell_width = self.cell_width * scale;
         let cell_height = self.cell_height * scale;
         let origin_x = (width - cols * cell_width) / 2;
         let origin_y = (height - rows * cell_height) / 2;
-        let x0 = (origin_x + col_start * cell_width).clamp(0, width);
-        let y0 = (origin_y + row_start * cell_height).clamp(0, height);
-        let x1 = (origin_x + col_end * cell_width).clamp(0, width);
-        let y1 = (origin_y + row_end * cell_height).clamp(0, height);
-        if x1 <= x0 || y1 <= y0 {
-            return Ok(None);
+
+        for row in 0..rows {
+            let y = origin_y + row * cell_height;
+            let y0 = y.clamp(0, height);
+            let y1 = (y + cell_height).clamp(0, height);
+            let row_offset = row as usize * cols as usize;
+            let mut run_start: Option<i32> = None;
+
+            for col in 0..cols {
+                let index = row_offset + col as usize;
+                let cell = cells[index];
+                let buffer_dirty = cell != buffer_cells[index];
+                if buffer_dirty && y1 > y0 {
+                    let x = origin_x + col * cell_width;
+                    self.draw_cell(
+                        pixels,
+                        width,
+                        height,
+                        x,
+                        y,
+                        cell_width,
+                        cell_height,
+                        scale,
+                        cell,
+                        true,
+                    );
+                }
+                let screen_dirty =
+                    buffer_dirty || displayed.is_some_and(|front| cell != front[index]);
+                if screen_dirty {
+                    run_start.get_or_insert(col);
+                } else if let Some(start) = run_start.take() {
+                    let x0 = (origin_x + start * cell_width).clamp(0, width);
+                    let x1 = (origin_x + col * cell_width).clamp(0, width);
+                    push_damage(&mut self.damage, x0, x1, y0, y1);
+                }
+            }
+            if let Some(start) = run_start {
+                let x0 = (origin_x + start * cell_width).clamp(0, width);
+                let x1 = (origin_x + cols * cell_width).clamp(0, width);
+                push_damage(&mut self.damage, x0, x1, y0, y1);
+            }
         }
-        fill_rect(pixels, width, height, x0, y0, x1 - x0, y1 - y0, [0; 3], 255);
-        self.draw_region(
-            pixels, width, height, cells, cols, rows, 255, scale, col_start, col_end, row_start,
-            row_end,
-        );
-        Ok(Some(Damage {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        }))
+        Ok(&self.damage)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_region(
+    fn draw_cell(
         &mut self,
         pixels: &mut [u8],
         width: i32,
         height: i32,
-        cells: &[Cell],
-        cols: i32,
-        rows: i32,
-        alpha: u8,
+        x: i32,
+        y: i32,
+        cell_width: i32,
+        cell_height: i32,
         scale: i32,
-        col_start: i32,
-        col_end: i32,
-        row_start: i32,
-        row_end: i32,
+        cell: Cell,
+        clear_black_bg: bool,
     ) {
-        let scale = scale.max(1);
-        let cell_width = self.cell_width * scale;
-        let cell_height = self.cell_height * scale;
-        let origin_x = (width - cols * cell_width) / 2;
-        let origin_y = (height - rows * cell_height) / 2;
-        for row in row_start..row_end {
-            for col in col_start..col_end {
-                let cell = cells[row as usize * cols as usize + col as usize];
-                let x = origin_x + col * cell_width;
-                let y = origin_y + row * cell_height;
-                if cell.bg != [0; 3] {
-                    fill_rect(
-                        pixels,
-                        width,
-                        height,
-                        x,
-                        y,
-                        cell_width,
-                        cell_height,
-                        cell.bg,
-                        alpha,
-                    );
-                }
-                if cell.ch == ' ' || cell.ch == '\0' {
-                    continue;
-                }
-                if let Some(block) = block_element(cell.ch) {
-                    draw_block(
-                        pixels,
-                        width,
-                        height,
-                        x,
-                        y,
-                        cell_width,
-                        cell_height,
-                        block,
-                        cell.fg,
-                        cell.bg,
-                        alpha,
-                    );
-                    continue;
-                }
-                let key = (cell.ch, scale);
-                let font = &self.font;
-                let glyph = self.glyphs.entry(key).or_insert_with(|| {
-                    let (metrics, coverage) = font.rasterize(cell.ch, FONT_PX * scale as f32);
-                    Glyph { metrics, coverage }
-                });
-                let glyph_x = x + glyph.metrics.xmin;
-                let baseline = y + self.ascent * scale;
-                let glyph_y = baseline - glyph.metrics.ymin - glyph.metrics.height as i32;
-                draw_glyph(
-                    pixels,
-                    width,
-                    height,
-                    glyph_x,
-                    glyph_y,
-                    x,
-                    y,
-                    cell_width,
-                    cell_height,
-                    glyph,
-                    cell.fg,
-                    cell.bg,
-                    alpha,
-                );
-            }
+        if clear_black_bg || cell.bg != [0; 3] {
+            fill_rect(
+                pixels,
+                width,
+                height,
+                x,
+                y,
+                cell_width,
+                cell_height,
+                cell.bg,
+                255,
+            );
         }
+        if cell.ch == ' ' || cell.ch == '\0' {
+            return;
+        }
+        if let Some(block) = block_element(cell.ch) {
+            draw_block(
+                pixels,
+                width,
+                height,
+                x,
+                y,
+                cell_width,
+                cell_height,
+                block,
+                cell.fg,
+                cell.bg,
+                255,
+            );
+            return;
+        }
+        let key = (cell.ch, scale);
+        let font = &self.font;
+        let glyph = self.glyphs.entry(key).or_insert_with(|| {
+            let (metrics, coverage) = font.rasterize(cell.ch, FONT_PX * scale as f32);
+            Glyph { metrics, coverage }
+        });
+        let glyph_x = x + glyph.metrics.xmin;
+        let baseline = y + self.ascent * scale;
+        let glyph_y = baseline - glyph.metrics.ymin - glyph.metrics.height as i32;
+        draw_glyph(
+            pixels,
+            width,
+            height,
+            glyph_x,
+            glyph_y,
+            x,
+            y,
+            cell_width,
+            cell_height,
+            glyph,
+            cell.fg,
+            cell.bg,
+            255,
+        );
     }
 }
+fn push_damage(damage: &mut Vec<Damage>, x0: i32, x1: i32, y0: i32, y1: i32) {
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rect = Damage {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    if let Some(last) = damage.last_mut()
+        && last.x == rect.x
+        && last.width == rect.width
+        && last.y + last.height == rect.y
+    {
+        last.height += rect.height;
+    } else {
+        damage.push(rect);
+    }
+}
+
 fn resolve_monospace_font() -> Result<PathBuf> {
     let mut candidates = vec![PathBuf::from(
         "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
@@ -548,5 +639,184 @@ mod tests {
                 "row {row} of a lower half over an upper half"
             );
         }
+    }
+
+    #[test]
+    fn delta_emits_tight_damage_and_matches_full_render() {
+        let Ok(mut rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        let (cols, rows) = (20, 10);
+        let (cell_w, cell_h) = (rasterizer.cell_width, rasterizer.cell_height);
+        let (width, height) = (cols * cell_w, rows * cell_h);
+        let blank = Cell::default();
+        let mut prev = vec![blank; (cols * rows) as usize];
+        prev[5 * cols as usize + 10] = Cell {
+            ch: 'A',
+            fg: [100, 200, 250],
+            bg: [10, 20, 30],
+        };
+        prev[0] = Cell {
+            ch: 'X',
+            fg: [220, 220, 220],
+            bg: [40, 0, 0],
+        };
+        let mut next = prev.clone();
+        next[0] = blank;
+        next[(rows - 1) as usize * cols as usize + (cols - 1) as usize] = Cell {
+            ch: 'Z',
+            fg: [0, 255, 0],
+            bg: [5, 5, 5],
+        };
+
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut oracle = vec![0u8; (width * height * 4) as usize];
+        rasterizer
+            .render(&mut pixels, width, height, &prev, cols, rows, 1)
+            .unwrap();
+        let damage = rasterizer
+            .render_delta(&mut pixels, width, height, &next, &prev, cols, rows, 1)
+            .unwrap()
+            .to_vec();
+        rasterizer
+            .render(&mut oracle, width, height, &next, cols, rows, 1)
+            .unwrap();
+
+        assert_eq!(pixels, oracle);
+        assert_eq!(
+            damage,
+            vec![
+                Damage {
+                    x: 0,
+                    y: 0,
+                    width: cell_w,
+                    height: cell_h,
+                },
+                Damage {
+                    x: (cols - 1) * cell_w,
+                    y: (rows - 1) * cell_h,
+                    width: cell_w,
+                    height: cell_h,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn delta_coalesces_vertical_block_damage() {
+        let Ok(mut rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        let (cols, rows) = (10, 6);
+        let (cell_w, cell_h) = (rasterizer.cell_width, rasterizer.cell_height);
+        let (width, height) = (cols * cell_w, rows * cell_h);
+        let blank = Cell::default();
+        let prev = vec![blank; (cols * rows) as usize];
+        let mut next = prev.clone();
+        for row in 2..5 {
+            for col in 3..6 {
+                next[row * cols as usize + col] = Cell {
+                    ch: '█',
+                    fg: [10, 200, 30],
+                    bg: [0; 3],
+                };
+            }
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut oracle = vec![0u8; (width * height * 4) as usize];
+        rasterizer
+            .render(&mut pixels, width, height, &prev, cols, rows, 1)
+            .unwrap();
+        let damage = rasterizer
+            .render_delta(&mut pixels, width, height, &next, &prev, cols, rows, 1)
+            .unwrap()
+            .to_vec();
+        rasterizer
+            .render(&mut oracle, width, height, &next, cols, rows, 1)
+            .unwrap();
+
+        assert_eq!(pixels, oracle);
+        assert_eq!(
+            damage,
+            vec![Damage {
+                x: 3 * cell_w,
+                y: 2 * cell_h,
+                width: 3 * cell_w,
+                height: 3 * cell_h,
+            }]
+        );
+    }
+
+    #[test]
+    fn swapping_buffers_repairs_stale_cells_and_damages_displayed_frame() {
+        let Ok(mut rasterizer) = Rasterizer::load() else {
+            eprintln!("no monospace font; skipping");
+            return;
+        };
+        let blank = Cell::default();
+        let block = Cell { ch: '█', ..blank };
+        let next = [blank; 3];
+        let displayed = [blank, blank, block];
+        let (cell_w, cell_h) = (rasterizer.cell_width, rasterizer.cell_height);
+        let (width, height) = (3 * cell_w, cell_h);
+        let geometry = FrameGeometry {
+            buffer_size: (width, height),
+            grid: (3, 1),
+            scale: 1,
+        };
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        let mut expected = pixels.clone();
+        rasterizer
+            .render(&mut expected, width, height, &next, 3, 1, 1)
+            .unwrap();
+
+        // Stale cell in col 0 and displayed cell in col 2 produce two tight rects (skipping col 1).
+        let spare_stale = [block, blank, blank];
+        rasterizer
+            .render(&mut pixels, width, height, &spare_stale, 3, 1, 1)
+            .unwrap();
+        let damage = rasterizer
+            .render_buffer_delta(&mut pixels, geometry, &next, &spare_stale, Some(&displayed))
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            damage,
+            vec![
+                Damage {
+                    x: 0,
+                    y: 0,
+                    width: cell_w,
+                    height: cell_h,
+                },
+                Damage {
+                    x: 2 * cell_w,
+                    y: 0,
+                    width: cell_w,
+                    height: cell_h,
+                },
+            ]
+        );
+        assert_eq!(pixels, expected);
+
+        // Even when the spare already holds the next frame, col 2 must still be damaged.
+        rasterizer
+            .render(&mut pixels, width, height, &next, 3, 1, 1)
+            .unwrap();
+        let damage = rasterizer
+            .render_buffer_delta(&mut pixels, geometry, &next, &next, Some(&displayed))
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            damage,
+            vec![Damage {
+                x: 2 * cell_w,
+                y: 0,
+                width: cell_w,
+                height: cell_h,
+            }]
+        );
+        assert_eq!(pixels, expected);
     }
 }
