@@ -147,23 +147,26 @@ fn effect_names() -> Vec<String> {
 /// Sets every color option the effect has: gradients and lists get all of `colors`, a single color the first.
 fn color_args(name: &str, colors: &[String]) -> Vec<String> {
     let mut args = Vec::new();
-    let Some(first) = colors.first() else {
+    if colors.is_empty() {
         return args;
-    };
+    }
     let command = Cli::command();
     let Some(effect) = command.find_subcommand(name) else {
         return args;
     };
-    for option in effect.get_arguments().filter_map(|arg| arg.get_long()) {
-        if ["gradient-stops", "-colors", "-color-gradient"]
+    for arg in effect.get_arguments() {
+        let Some(option) = arg.get_long() else {
+            continue;
+        };
+        if ["gradient-stops", "-colors", "-color-gradient", "-color"]
             .iter()
             .any(|end| option.ends_with(end))
         {
+            // The name doesn't say whether it takes a list: swarm's `--base-color` does.
+            let takes_list = arg.get_num_args().is_some_and(|num| num.max_values() > 1);
+            let count = if takes_list { colors.len() } else { 1 };
             args.push(format!("--{option}"));
-            args.extend(colors.iter().cloned());
-        } else if option.ends_with("-color") {
-            args.push(format!("--{option}"));
-            args.push(first.clone());
+            args.extend(colors[..count].iter().cloned());
         }
     }
     args
@@ -285,6 +288,30 @@ mod tests {
                     let option = format!("--{}", arg.get_long().unwrap());
                     assert!(args.contains(&option), "{name} {option}");
                 }
+            }
+        }
+    }
+
+    /// Tries each option with three colors to see if it takes a list, so its name doesn't matter.
+    #[test]
+    fn color_lists_get_every_color() {
+        let list = colors(&["ff0000", "00ff00", "0000ff"]);
+        for name in effect_names() {
+            let args = color_args(&name, &list);
+            for (at, option) in args.iter().enumerate().filter(|(_, a)| a.starts_with("--")) {
+                let given = args[at + 1..]
+                    .iter()
+                    .take_while(|arg| !arg.starts_with("--"))
+                    .count();
+                let parsed = ["ttfx", &name, option]
+                    .into_iter()
+                    .chain(list.iter().map(String::as_str));
+                let expected = if Cli::try_parse_from(parsed).is_ok() {
+                    list.len()
+                } else {
+                    1
+                };
+                assert_eq!(given, expected, "{name} {option}");
             }
         }
     }
