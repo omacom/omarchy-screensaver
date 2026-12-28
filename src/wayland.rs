@@ -15,13 +15,13 @@ use signal_hook::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_registry,
+    dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
     reexports::{calloop::EventLoop, calloop_wayland_source::WaylandSource},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
@@ -37,7 +37,7 @@ use smithay_client_toolkit::{
     },
 };
 use wayland_client::{
-    Connection, QueueHandle,
+    Connection, QueueHandle, WEnum,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
@@ -627,10 +627,7 @@ impl SeatHandler for App {
         capability: Capability,
     ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
-            match self.seat_state.get_keyboard(qh, &seat, None) {
-                Ok(keyboard) => self.keyboard = Some(keyboard),
-                Err(error) => self.failure = Some(anyhow!("creating keyboard: {error}")),
-            }
+            self.keyboard = Some(seat.get_keyboard(qh, Keyboard));
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
             match self.seat_state.get_pointer(qh, &seat) {
@@ -657,67 +654,30 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
-impl KeyboardHandler for App {
-    fn enter(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+/// The keyboard, read straight from wl_keyboard: any key dismisses, so there is no keymap to
+/// interpret and no need for libxkbcommon.
+struct Keyboard;
+
+impl Dispatch2<wl_keyboard::WlKeyboard, App> for Keyboard {
+    fn event(
+        &self,
+        app: &mut App,
         _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
-        _: u32,
-        _: &[u32],
-        _: &[Keysym],
-    ) {
-    }
-    fn leave(
-        &mut self,
+        event: wl_keyboard::Event,
         _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
-        _: u32,
+        _: &QueueHandle<App>,
     ) {
-        // Hyprland transfers focus between per-output layer surfaces during startup.
-        self.keyboard_transition(KeyboardTransition::FocusLeft);
-    }
-    fn press_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: KeyEvent,
-    ) {
-        self.keyboard_transition(KeyboardTransition::KeyPressed);
-    }
-    fn repeat_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: KeyEvent,
-    ) {
-    }
-    fn release_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: KeyEvent,
-    ) {
-    }
-    fn update_modifiers(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: Modifiers,
-        _: RawModifiers,
-        _: u32,
-    ) {
+        match event {
+            // Hyprland transfers focus between per-output layer surfaces during startup.
+            wl_keyboard::Event::Leave { .. } => {
+                app.keyboard_transition(KeyboardTransition::FocusLeft);
+            }
+            wl_keyboard::Event::Key {
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => app.keyboard_transition(KeyboardTransition::KeyPressed),
+            _ => {}
+        }
     }
 }
 

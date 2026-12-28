@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, fs, path::PathBuf, process::Command};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
 use fontdue::{Font, FontSettings, Metrics};
@@ -6,6 +6,11 @@ use fontdue::{Font, FontSettings, Metrics};
 use crate::vt::Cell;
 
 const FONT_PX: f32 = 24.0; // Qt's 18 pt terminal font at the standard 96 DPI.
+
+/// JetBrains Mono, cut down to the text and drawing characters a screensaver.txt is likely to
+/// hold, with the characters it lacks that effects draw added from Noto: the half-width katakana
+/// of matrix and the extended Latin of decrypt.
+const FONT: &[u8] = include_bytes!("../assets/fonts/screensaver.ttf");
 
 struct Glyph {
     metrics: Metrics,
@@ -30,21 +35,16 @@ pub struct Rasterizer {
 
 impl Rasterizer {
     pub fn load() -> Result<Self> {
-        let path = resolve_monospace_font()?;
-        let data = fs::read(&path)
-            .with_context(|| format!("cannot read monospace font {}", path.display()))?;
-        let font = Font::from_bytes(
-            data,
-            FontSettings {
-                scale: FONT_PX,
-                load_substitutions: false,
-                ..FontSettings::default()
-            },
-        )
-        .map_err(|error| anyhow!("cannot parse monospace font {}: {error}", path.display()))?;
+        let settings = FontSettings {
+            scale: FONT_PX,
+            load_substitutions: false,
+            ..FontSettings::default()
+        };
+        let font = Font::from_bytes(FONT, settings)
+            .map_err(|error| anyhow!("cannot parse the embedded font: {error}"))?;
         let line = font
             .horizontal_line_metrics(FONT_PX)
-            .context("selected font has no horizontal metrics")?;
+            .context("the embedded font has no horizontal metrics")?;
         let cell_width = font.metrics('M', FONT_PX).advance_width.round().max(1.0) as i32;
         let cell_height = line.new_line_size.ceil().max(1.0) as i32;
         let ascent = line.ascent.ceil() as i32;
@@ -233,37 +233,6 @@ impl Rasterizer {
             }
         }
     }
-}
-fn resolve_monospace_font() -> Result<PathBuf> {
-    let mut candidates = vec![PathBuf::from(
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-    )];
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"));
-        candidates.push(home.join(".fonts/JetBrainsMonoNerdFont-Regular.ttf"));
-    }
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return Ok(path);
-    }
-    let output = Command::new("fc-match")
-        .args([
-            "-f",
-            "%{file}\n",
-            "JetBrainsMono Nerd Font,JetBrains Mono,monospace:style=Regular",
-        ])
-        .output()
-        .context("cannot locate a monospace font: fc-match failed")?;
-    let path = PathBuf::from(
-        String::from_utf8(output.stdout)
-            .context("fc-match returned a non-UTF-8 font path")?
-            .lines()
-            .next()
-            .unwrap_or_default(),
-    );
-    if !output.status.success() || !path.is_file() {
-        return Err(anyhow!("fc-match did not return a readable monospace font"));
-    }
-    Ok(path)
 }
 
 fn validate_target(
@@ -487,11 +456,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_embedded_font_has_what_the_effects_and_branding_draw() {
+        let font = Rasterizer::load().unwrap().font;
+        // A sample of the text and art people type.
+        let typed = "ΩλЖя•€→●╔╬".chars();
+        // decrypt draws from this whole range; U+00AD, the soft hyphen, is not in it.
+        let latin = '\u{ae}'..='\u{1c3}';
+        // omarchy media ascii draws images in braille; its first character is blank.
+        let braille = '\u{2801}'..='\u{28ff}';
+        let katakana = '\u{ff61}'..='\u{ff9f}';
+        for ch in ('!'..='~').chain(latin).chain(braille).chain(katakana).chain(typed) {
+            assert!(font.has_glyph(ch), "{ch} is missing");
+            let (metrics, coverage) = font.rasterize(ch, FONT_PX);
+            assert!(coverage.iter().any(|&alpha| alpha > 0), "{ch} is blank");
+            assert_eq!(metrics.advance_width, FONT_PX * 0.6, "{ch} is off the grid");
+        }
+    }
+
+    #[test]
+    fn no_effect_draws_a_character_the_font_lacks() {
+        let font = Rasterizer::load().unwrap().font;
+        for effect in crate::engine::effect_names() {
+            let options = crate::options::Options {
+                effect: Some(effect.clone()),
+                seed: Some(1),
+                ..Default::default()
+            };
+            let input = include_str!("../assets/screensaver.txt").to_owned();
+            let mut animation = crate::engine::Animation::new(input, options, 100, 30).unwrap();
+            for _ in 0..300 {
+                animation.advance().unwrap();
+                for cell in animation.cells() {
+                    let drawn = block_element(cell.ch).is_some() || font.has_glyph(cell.ch);
+                    assert!(drawn, "{effect} draws {:?}, which is missing", cell.ch);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stacked_full_blocks_leave_no_seam() {
-        let Ok(mut rasterizer) = Rasterizer::load() else {
-            eprintln!("no monospace font; skipping");
-            return;
-        };
+        let mut rasterizer = Rasterizer::load().unwrap();
         let fg = [200, 100, 50];
         let cell = Cell {
             ch: '█',
@@ -514,10 +519,7 @@ mod tests {
 
     #[test]
     fn a_lower_half_meets_the_upper_half_below_it() {
-        let Ok(mut rasterizer) = Rasterizer::load() else {
-            eprintln!("no monospace font; skipping");
-            return;
-        };
+        let mut rasterizer = Rasterizer::load().unwrap();
         let fg = [200, 100, 50];
         let lower = Cell {
             ch: '▄',
