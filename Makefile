@@ -10,14 +10,16 @@ PREFIX           ?= /usr/local
 CARGO            ?= cargo
 CARGO_TARGET_DIR ?= build/rust
 RUNFLAGS          ?=
-BIN               := $(CARGO_TARGET_DIR)/release/omarchy-launch-screensaver
+# Static linking needs the target named, or it would apply to build-time macros too.
+TARGET           ?= $(shell rustc -vV | sed -n 's/^host: //p')
+BIN               := $(CARGO_TARGET_DIR)/$(TARGET)/release/omarchy-launch-screensaver
 
 export CARGO_TARGET_DIR
 
 .PHONY: all benchmark check clean run install
 
 all:
-	$(CARGO) build --release
+	RUSTFLAGS="$(RUSTFLAGS) -C target-feature=+crt-static" $(CARGO) build --release --locked --target $(TARGET)
 	@echo $(BIN)
 
 benchmark:

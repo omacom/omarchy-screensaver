@@ -29,10 +29,10 @@ omarchy-launch-screensaver [force] [options]
 
 ## Build and test
 
-Building needs Rust, `pkg-config` and libxkbcommon. Running it needs a compositor with `wlr-layer-shell`, such as Hyprland, and a monospace font: JetBrains Mono Nerd Font, or the closest monospace font `fc-match` finds.
+Building needs Rust, a C linker and the static C library (part of `glibc` on Arch). The binary is statically linked and carries its own font, so running it needs only a compositor with `wlr-layer-shell`, such as Hyprland.
 
 ```bash
-make                                  # build/rust/release/omarchy-launch-screensaver
+make                                  # build/rust/<target>/release/omarchy-launch-screensaver
 make check                            # the test suite; needs no compositor
 make benchmark                        # render benchmark, checked byte-for-byte against a full redraw
 make install PREFIX="$HOME/.local"    # as $PREFIX/bin/omarchy-launch-screensaver, outside Omarchy's package
@@ -42,6 +42,6 @@ To release, bump the version in `Cargo.toml`, run `cargo update -p omarchy-launc
 
 ## Credits
 
-Written by [Tobi Lütke](https://github.com/tobi). Built on [ttfx](https://github.com/omacom/ttfx), [Smithay Client Toolkit](https://github.com/Smithay/client-toolkit) and [fontdue](https://github.com/mooman219/fontdue). The embedded katakana for the matrix effect, `assets/fonts/matrix-katakana.ttf`, is the half-width katakana of Noto Sans Mono CJK JP Regular, enlarged 15% and centered in JetBrains Mono's cell, under the [SIL Open Font License](assets/fonts/OFL.txt).
+Written by [Tobi Lütke](https://github.com/tobi). Built on [ttfx](https://github.com/omacom/ttfx), [Smithay Client Toolkit](https://github.com/Smithay/client-toolkit) and [fontdue](https://github.com/mooman219/fontdue). The embedded font, `assets/fonts/screensaver.ttf`, is a subset of JetBrains Mono Regular (Latin, Greek, Cyrillic, box drawing, geometric shapes and braille) plus the half-width katakana of Noto Sans Mono CJK JP Regular, enlarged 15% and centered in the cell, under the [SIL Open Font License](assets/fonts/OFL.txt).
 
 MIT; see [LICENSE](LICENSE).

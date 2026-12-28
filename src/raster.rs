@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, fs, path::PathBuf, process::Command};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
 use fontdue::{Font, FontSettings, Metrics};
@@ -7,9 +7,9 @@ use crate::vt::Cell;
 
 const FONT_PX: f32 = 24.0; // Qt's 18 pt terminal font at the standard 96 DPI.
 
-/// The half-width katakana matrix rains, which JetBrains Mono lacks. Embedded because the
-/// CJK fonts Omarchy installs are variable ones, whose glyphs fontdue draws blank.
-const KATAKANA: &[u8] = include_bytes!("../assets/fonts/matrix-katakana.ttf");
+/// JetBrains Mono, cut down to the text and drawing characters a screensaver.txt is likely to
+/// hold, with the half-width katakana the matrix effect rains added to it.
+const FONT: &[u8] = include_bytes!("../assets/fonts/screensaver.ttf");
 
 struct Glyph {
     metrics: Metrics,
@@ -26,7 +26,6 @@ pub struct Damage {
 
 pub struct Rasterizer {
     font: Font,
-    katakana: Font,
     glyphs: HashMap<(char, i32), Glyph>,
     cell_width: i32,
     cell_height: i32,
@@ -35,21 +34,21 @@ pub struct Rasterizer {
 
 impl Rasterizer {
     pub fn load() -> Result<Self> {
-        let path = resolve_monospace_font()?;
-        let data = fs::read(&path)
-            .with_context(|| format!("cannot read monospace font {}", path.display()))?;
-        let font = parse_font(&data)
-            .with_context(|| format!("cannot parse monospace font {}", path.display()))?;
-        let katakana = parse_font(KATAKANA).context("cannot parse the embedded katakana")?;
+        let settings = FontSettings {
+            scale: FONT_PX,
+            load_substitutions: false,
+            ..FontSettings::default()
+        };
+        let font = Font::from_bytes(FONT, settings)
+            .map_err(|error| anyhow!("cannot parse the embedded font: {error}"))?;
         let line = font
             .horizontal_line_metrics(FONT_PX)
-            .context("selected font has no horizontal metrics")?;
+            .context("the embedded font has no horizontal metrics")?;
         let cell_width = font.metrics('M', FONT_PX).advance_width.round().max(1.0) as i32;
         let cell_height = line.new_line_size.ceil().max(1.0) as i32;
         let ascent = line.ascent.ceil() as i32;
         Ok(Self {
             font,
-            katakana,
             glyphs: HashMap::new(),
             cell_width,
             cell_height,
@@ -207,13 +206,8 @@ impl Rasterizer {
                     continue;
                 }
                 let key = (cell.ch, scale);
-                let (monospace, katakana) = (&self.font, &self.katakana);
+                let font = &self.font;
                 let glyph = self.glyphs.entry(key).or_insert_with(|| {
-                    let font = if monospace.has_glyph(cell.ch) || !katakana.has_glyph(cell.ch) {
-                        monospace
-                    } else {
-                        katakana
-                    };
                     let (metrics, coverage) = font.rasterize(cell.ch, FONT_PX * scale as f32);
                     Glyph { metrics, coverage }
                 });
@@ -238,47 +232,6 @@ impl Rasterizer {
             }
         }
     }
-}
-
-fn parse_font(data: &[u8]) -> Result<Font> {
-    let settings = FontSettings {
-        scale: FONT_PX,
-        load_substitutions: false,
-        ..FontSettings::default()
-    };
-    Font::from_bytes(data, settings).map_err(|error| anyhow!(error))
-}
-
-fn resolve_monospace_font() -> Result<PathBuf> {
-    let mut candidates = vec![PathBuf::from(
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-    )];
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"));
-        candidates.push(home.join(".fonts/JetBrainsMonoNerdFont-Regular.ttf"));
-    }
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return Ok(path);
-    }
-    let output = Command::new("fc-match")
-        .args([
-            "-f",
-            "%{file}\n",
-            "JetBrainsMono Nerd Font,JetBrains Mono,monospace:style=Regular",
-        ])
-        .output()
-        .context("cannot locate a monospace font: fc-match failed")?;
-    let path = PathBuf::from(
-        String::from_utf8(output.stdout)
-            .context("fc-match returned a non-UTF-8 font path")?
-            .lines()
-            .next()
-            .unwrap_or_default(),
-    );
-    if !output.status.success() || !path.is_file() {
-        return Err(anyhow!("fc-match did not return a readable monospace font"));
-    }
-    Ok(path)
 }
 
 fn validate_target(
@@ -502,46 +455,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_half_width_katakana_is_embedded_and_fits_its_cell() {
-        let katakana = parse_font(KATAKANA).unwrap();
-        for ch in '\u{ff61}'..='\u{ff9f}' {
-            assert!(katakana.has_glyph(ch), "{ch} is missing");
-            let (metrics, coverage) = katakana.rasterize(ch, FONT_PX);
+    fn the_embedded_font_has_what_the_effects_and_branding_draw() {
+        let font = Rasterizer::load().unwrap().font;
+        // The effects' symbols, then a sample of the text and art people type.
+        let symbols = "¦°·•─│◉◎●◦¤ÅéßłőΩλЖя€→╔╬".chars();
+        // omarchy media ascii draws images in braille; its first character is blank.
+        let braille = '\u{2801}'..='\u{28ff}';
+        let katakana = '\u{ff61}'..='\u{ff9f}';
+        for ch in ('!'..='~').chain(braille).chain(katakana).chain(symbols) {
+            assert!(font.has_glyph(ch), "{ch} is missing");
+            let (metrics, coverage) = font.rasterize(ch, FONT_PX);
             assert!(coverage.iter().any(|&alpha| alpha > 0), "{ch} is blank");
             assert_eq!(metrics.advance_width, FONT_PX * 0.6, "{ch} is off the grid");
         }
     }
 
     #[test]
-    fn katakana_the_monospace_font_lacks_is_not_a_missing_glyph_box() {
-        let Ok(mut rasterizer) = Rasterizer::load() else {
-            eprintln!("no monospace font; skipping");
-            return;
-        };
-        let (width, height) = (rasterizer.cell_width, rasterizer.cell_height);
-        let mut draw = |ch| {
-            let cell = Cell {
-                ch,
-                fg: [255; 3],
-                bg: [0; 3],
-            };
-            let mut pixels = vec![0u8; (width * height * 4) as usize];
-            rasterizer
-                .render(&mut pixels, width, height, &[cell], 1, 1, 1)
-                .unwrap();
-            pixels
-        };
-        let missing = draw('\u{10fffe}');
-        assert_ne!(draw('ｱ'), missing);
-        assert_ne!(draw('ｱ'), draw('ｶ'));
-    }
-
-    #[test]
     fn stacked_full_blocks_leave_no_seam() {
-        let Ok(mut rasterizer) = Rasterizer::load() else {
-            eprintln!("no monospace font; skipping");
-            return;
-        };
+        let mut rasterizer = Rasterizer::load().unwrap();
         let fg = [200, 100, 50];
         let cell = Cell {
             ch: '█',
@@ -564,10 +495,7 @@ mod tests {
 
     #[test]
     fn a_lower_half_meets_the_upper_half_below_it() {
-        let Ok(mut rasterizer) = Rasterizer::load() else {
-            eprintln!("no monospace font; skipping");
-            return;
-        };
+        let mut rasterizer = Rasterizer::load().unwrap();
         let fg = [200, 100, 50];
         let lower = Cell {
             ch: '▄',
