@@ -33,10 +33,17 @@ pub struct Animation {
 }
 
 impl Animation {
-    pub fn new(input: String, options: Options, cols: i32, rows: i32) -> Result<Self> {
+    /// `avoid` names effects to skip in a random pick, such as those other outputs are showing.
+    pub fn new(
+        input: String,
+        options: Options,
+        cols: i32,
+        rows: i32,
+        avoid: &[&str],
+    ) -> Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let running = build_effect(&input, &options, cols, rows)?;
+        let running = build_effect(&input, &options, cols, rows, avoid)?;
         Ok(Self {
             input,
             options,
@@ -48,7 +55,13 @@ impl Animation {
         })
     }
 
-    pub fn resize(&mut self, cols: i32, rows: i32) -> Result<()> {
+    /// `avoid` is called only when an effect is picked, so callers can gather the names lazily.
+    pub fn resize<'a>(
+        &mut self,
+        cols: i32,
+        rows: i32,
+        avoid: impl FnOnce() -> Vec<&'a str>,
+    ) -> Result<()> {
         let (cols, rows) = (cols.max(1), rows.max(1));
         if (cols, rows) == (self.cols, self.rows) {
             return Ok(());
@@ -58,20 +71,21 @@ impl Animation {
         self.cells
             .resize(cols as usize * rows as usize, Cell::default());
         self.pending_frame = None;
-        self.running = build_effect(&self.input, &self.options, cols, rows)?;
+        self.running = build_effect(&self.input, &self.options, cols, rows, &avoid())?;
         Ok(())
     }
 
     /// Advances and rasterizes exactly one ttfx simulation frame.
     /// Returns whether the resulting cell grid changed.
-    pub fn advance(&mut self) -> Result<bool> {
-        self.advance_deferred()?;
+    pub fn advance<'a>(&mut self, avoid: impl FnOnce() -> Vec<&'a str>) -> Result<bool> {
+        self.advance_deferred(avoid)?;
         self.rasterize_pending()
     }
 
     /// Advances the simulation while deferring VT parsing until presentation.
-    pub fn advance_deferred(&mut self) -> Result<()> {
-        self.pending_frame = Some(self.next_frame()?);
+    /// An effect that ends is followed by a new pick, which skips the effects `avoid` returns.
+    pub fn advance_deferred<'a>(&mut self, avoid: impl FnOnce() -> Vec<&'a str>) -> Result<()> {
+        self.pending_frame = Some(self.next_frame(avoid)?);
         Ok(())
     }
 
@@ -84,11 +98,12 @@ impl Animation {
             .map_err(anyhow::Error::msg)
     }
 
-    fn next_frame(&mut self) -> Result<String> {
+    fn next_frame<'a>(&mut self, avoid: impl FnOnce() -> Vec<&'a str>) -> Result<String> {
         match self.running.effect.next_frame(&mut self.running.ctx) {
             Some(frame) => Ok(frame),
             None => {
-                self.running = build_effect(&self.input, &self.options, self.cols, self.rows)?;
+                self.running =
+                    build_effect(&self.input, &self.options, self.cols, self.rows, &avoid())?;
                 self.running
                     .effect
                     .next_frame(&mut self.running.ctx)
@@ -114,7 +129,13 @@ impl Animation {
     }
 }
 
-fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<RunningEffect> {
+fn build_effect(
+    input: &str,
+    options: &Options,
+    cols: i32,
+    rows: i32,
+    avoid: &[&str],
+) -> Result<RunningEffect> {
     let mut rng = options
         .seed
         .map(Rng::seeded)
@@ -123,6 +144,7 @@ fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<
         options.effect.as_deref(),
         &options.include_effects,
         &options.exclude_effects,
+        avoid,
         &mut rng,
     )?;
     let config = terminal_config(options, cols, rows);
@@ -158,6 +180,7 @@ fn pick_effect(
     requested: Option<&str>,
     include: &[String],
     exclude: &[String],
+    avoid: &[&str],
     rng: &mut Rng,
 ) -> Result<(String, ttfx::effects::EffectCommand)> {
     let all = effect_names();
@@ -183,6 +206,10 @@ fn pick_effect(
             names.retain(|name| !exclude.contains(name));
             if names.is_empty() {
                 bail!("no effects left after include/exclude");
+            }
+            // Avoiding is a preference: with too few effects left, repeats are allowed.
+            if names.iter().any(|name| !avoid.contains(&name.as_str())) {
+                names.retain(|name| !avoid.contains(&name.as_str()));
             }
             names[rng.choice_index(names.len())].clone()
         }
@@ -220,5 +247,39 @@ fn terminal_config(options: &Options, cols: i32, rows: i32) -> TerminalConfig {
         anchor_canvas: Anchor::parse(&options.anchor_canvas).unwrap_or(Anchor::C),
         anchor_text: Anchor::parse(&options.anchor_text).unwrap_or(Anchor::C),
         ..TerminalConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effect_names, pick_effect};
+    use ttfx::utils::rng::Rng;
+
+    fn pick(include: &[&str], avoid: &[&str], seed: u64) -> String {
+        let include: Vec<String> = include.iter().map(|name| (*name).to_owned()).collect();
+        pick_effect(None, &include, &[], avoid, &mut Rng::seeded(seed))
+            .expect("pick effect")
+            .0
+    }
+
+    #[test]
+    fn random_pick_skips_effects_other_outputs_show() {
+        for seed in 0..64 {
+            let name = pick(&["beams", "decrypt", "matrix"], &["beams", "matrix"], seed);
+            assert_eq!(name, "decrypt");
+        }
+    }
+
+    #[test]
+    fn random_pick_repeats_when_avoiding_leaves_nothing() {
+        assert_eq!(pick(&["matrix"], &["matrix"], 1), "matrix");
+    }
+
+    #[test]
+    fn pinned_effect_ignores_avoid() {
+        let (name, _) = pick_effect(Some("matrix"), &[], &[], &["matrix"], &mut Rng::seeded(1))
+            .expect("pick effect");
+        assert_eq!(name, "matrix");
+        assert!(effect_names().contains(&name));
     }
 }
