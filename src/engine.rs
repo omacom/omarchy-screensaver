@@ -136,7 +136,7 @@ fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<
     Ok(RunningEffect { ctx, effect, name })
 }
 
-fn effect_names() -> Vec<String> {
+pub(crate) fn effect_names() -> Vec<String> {
     Cli::command()
         .get_subcommands()
         .map(|command| command.get_name().to_owned())

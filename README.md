@@ -42,6 +42,6 @@ To release, bump the version in `Cargo.toml`, run `cargo update -p omarchy-launc
 
 ## Credits
 
-Written by [Tobi Lütke](https://github.com/tobi). Built on [ttfx](https://github.com/omacom/ttfx), [Smithay Client Toolkit](https://github.com/Smithay/client-toolkit) and [fontdue](https://github.com/mooman219/fontdue). The embedded font, `assets/fonts/screensaver.ttf`, is a subset of JetBrains Mono Regular (Latin, Greek, Cyrillic, box drawing, geometric shapes and braille) plus the half-width katakana of Noto Sans Mono CJK JP Regular, enlarged 15% and centered in the cell, under the [SIL Open Font License](assets/fonts/OFL.txt).
+Written by [Tobi Lütke](https://github.com/tobi). Built on [ttfx](https://github.com/omacom/ttfx), [Smithay Client Toolkit](https://github.com/Smithay/client-toolkit) and [fontdue](https://github.com/mooman219/fontdue). The embedded font, `assets/fonts/screensaver.ttf`, is a subset of JetBrains Mono Regular (Latin, Greek, Cyrillic, box drawing, geometric shapes and braille), the extended Latin it lacks from Noto Sans Mono Regular, and the half-width katakana of Noto Sans Mono CJK JP Regular, enlarged 15% and centered in the cell, under the [SIL Open Font License](assets/fonts/OFL.txt).
 
 MIT; see [LICENSE](LICENSE).

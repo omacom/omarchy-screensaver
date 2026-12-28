@@ -8,7 +8,8 @@ use crate::vt::Cell;
 const FONT_PX: f32 = 24.0; // Qt's 18 pt terminal font at the standard 96 DPI.
 
 /// JetBrains Mono, cut down to the text and drawing characters a screensaver.txt is likely to
-/// hold, with the half-width katakana the matrix effect rains added to it.
+/// hold, with the characters it lacks that effects draw added from Noto: the half-width katakana
+/// of matrix and the extended Latin of decrypt.
 const FONT: &[u8] = include_bytes!("../assets/fonts/screensaver.ttf");
 
 struct Glyph {
@@ -457,16 +458,39 @@ mod tests {
     #[test]
     fn the_embedded_font_has_what_the_effects_and_branding_draw() {
         let font = Rasterizer::load().unwrap().font;
-        // The effects' symbols, then a sample of the text and art people type.
-        let symbols = "¦°·•─│◉◎●◦¤ÅéßłőΩλЖя€→╔╬".chars();
+        // A sample of the text and art people type.
+        let typed = "ΩλЖя•€→●╔╬".chars();
+        // decrypt draws from this whole range; U+00AD, the soft hyphen, is not in it.
+        let latin = '\u{ae}'..='\u{1c3}';
         // omarchy media ascii draws images in braille; its first character is blank.
         let braille = '\u{2801}'..='\u{28ff}';
         let katakana = '\u{ff61}'..='\u{ff9f}';
-        for ch in ('!'..='~').chain(braille).chain(katakana).chain(symbols) {
+        for ch in ('!'..='~').chain(latin).chain(braille).chain(katakana).chain(typed) {
             assert!(font.has_glyph(ch), "{ch} is missing");
             let (metrics, coverage) = font.rasterize(ch, FONT_PX);
             assert!(coverage.iter().any(|&alpha| alpha > 0), "{ch} is blank");
             assert_eq!(metrics.advance_width, FONT_PX * 0.6, "{ch} is off the grid");
+        }
+    }
+
+    #[test]
+    fn no_effect_draws_a_character_the_font_lacks() {
+        let font = Rasterizer::load().unwrap().font;
+        for effect in crate::engine::effect_names() {
+            let options = crate::options::Options {
+                effect: Some(effect.clone()),
+                seed: Some(1),
+                ..Default::default()
+            };
+            let input = include_str!("../assets/screensaver.txt").to_owned();
+            let mut animation = crate::engine::Animation::new(input, options, 100, 30).unwrap();
+            for _ in 0..300 {
+                animation.advance().unwrap();
+                for cell in animation.cells() {
+                    let drawn = block_element(cell.ch).is_some() || font.has_glyph(cell.ch);
+                    assert!(drawn, "{effect} draws {:?}, which is missing", cell.ch);
+                }
+            }
         }
     }
 
