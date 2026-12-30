@@ -12,7 +12,7 @@ use ttfx::{
 };
 
 use crate::{
-    options::Options,
+    options::{self, Options},
     vt::{self, Cell},
 };
 
@@ -85,16 +85,20 @@ impl Animation {
     }
 
     fn next_frame(&mut self) -> Result<String> {
-        match self.running.effect.next_frame(&mut self.running.ctx) {
-            Some(frame) => Ok(frame),
-            None => {
-                self.running = build_effect(&self.input, &self.options, self.cols, self.rows)?;
-                self.running
-                    .effect
-                    .next_frame(&mut self.running.ctx)
-                    .ok_or_else(|| anyhow!("ttfx effect '{}' produced no frame", self.running.name))
-            }
+        if let Some(frame) = self.running.effect.next_frame(&mut self.running.ctx) {
+            return Ok(frame);
         }
+        if let Some(fresh) = options::reload_input(&self.options)
+            && fresh != self.input
+            && let Ok((running, frame)) = start_effect(&fresh, &self.options, self.cols, self.rows)
+        {
+            self.input = fresh;
+            self.running = running;
+            return Ok(frame);
+        }
+        let (running, frame) = start_effect(&self.input, &self.options, self.cols, self.rows)?;
+        self.running = running;
+        Ok(frame)
     }
 
     pub fn cells(&self) -> &[Cell] {
@@ -112,6 +116,20 @@ impl Animation {
     pub fn effect_name(&self) -> &str {
         &self.running.name
     }
+}
+
+fn start_effect(
+    input: &str,
+    options: &Options,
+    cols: i32,
+    rows: i32,
+) -> Result<(RunningEffect, String)> {
+    let mut running = build_effect(input, options, cols, rows)?;
+    let frame = running
+        .effect
+        .next_frame(&mut running.ctx)
+        .ok_or_else(|| anyhow!("ttfx effect '{}' produced no frame", running.name))?;
+    Ok((running, frame))
 }
 
 fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<RunningEffect> {
@@ -220,5 +238,138 @@ fn terminal_config(options: &Options, cols: i32, rows: i32) -> TerminalConfig {
         anchor_canvas: Anchor::parse(&options.anchor_canvas).unwrap_or(Anchor::C),
         anchor_text: Anchor::parse(&options.anchor_text).unwrap_or(Anchor::C),
         ..TerminalConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env, fs,
+        path::PathBuf,
+        process,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::Animation;
+    use crate::options::{self, Options};
+
+    struct TempInput {
+        path: PathBuf,
+    }
+
+    impl TempInput {
+        fn new(contents: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "omarchy-screensaver-test-{}-{id}.txt",
+                process::id()
+            ));
+            fs::write(&path, contents).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempInput {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn grid_text(animation: &Animation) -> String {
+        animation
+            .cells()
+            .chunks(animation.cols() as usize)
+            .map(|row| row.iter().map(|cell| cell.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn finish_effect(animation: &mut Animation) {
+        for _ in 0..10_000 {
+            if animation
+                .running
+                .effect
+                .next_frame(&mut animation.running.ctx)
+                .is_none()
+            {
+                return;
+            }
+        }
+        panic!("effect did not complete within 10000 frames");
+    }
+
+    fn run_until_text(animation: &mut Animation, expected: &str) -> String {
+        for _ in 0..10_000 {
+            animation.advance().unwrap();
+            let text = grid_text(animation);
+            if text.contains(expected) {
+                return text;
+            }
+        }
+        panic!(
+            "grid never showed '{expected}'; last grid:\n{}",
+            grid_text(animation)
+        );
+    }
+
+    #[test]
+    fn reloads_updated_input_between_effects() {
+        let file = TempInput::new("FIRST BANNER\nSECOND LINE");
+        let options = Options {
+            input_path: Some(file.path.clone()),
+            effect: Some("print".into()),
+            seed: Some(1),
+            ..Options::default()
+        };
+        let input = options::load_input(&options).unwrap();
+        let mut animation = Animation::new(input, options, 32, 8).unwrap();
+
+        // Update the file before the first effect finishes; the current effect
+        // continues with the original text until it completes.
+        fs::write(&file.path, "NEXT").unwrap();
+        let first = run_until_text(&mut animation, "SECOND LINE");
+        assert!(first.contains("FIRST BANNER"));
+
+        // Once the effect completes, the next cycle picks up the updated text
+        // and leaves no characters behind from the larger previous canvas.
+        finish_effect(&mut animation);
+        let second = run_until_text(&mut animation, "NEXT");
+        assert!(!second.contains("FIRST"));
+        assert!(!second.contains("SECOND"));
+    }
+
+    #[test]
+    fn keeps_previous_input_when_reload_file_is_unavailable() {
+        let file = TempInput::new("STEADY");
+        let options = Options {
+            input_path: Some(file.path.clone()),
+            effect: Some("print".into()),
+            seed: Some(1),
+            ..Options::default()
+        };
+        let input = options::load_input(&options).unwrap();
+        let mut animation = Animation::new(input, options, 32, 8).unwrap();
+
+        // Empty file mid-write keeps the last good text.
+        fs::write(&file.path, "").unwrap();
+        finish_effect(&mut animation);
+        run_until_text(&mut animation, "STEADY");
+
+        // Invalid UTF-8 keeps the last good text.
+        fs::write(&file.path, [0xff, 0xfe]).unwrap();
+        finish_effect(&mut animation);
+        run_until_text(&mut animation, "STEADY");
+
+        // Missing file keeps the last good text.
+        fs::remove_file(&file.path).unwrap();
+        finish_effect(&mut animation);
+        run_until_text(&mut animation, "STEADY");
+
+        // Writing valid text again resumes reloading on the next cycle.
+        fs::write(&file.path, "RECOVERED").unwrap();
+        finish_effect(&mut animation);
+        let recovered = run_until_text(&mut animation, "RECOVERED");
+        assert!(!recovered.contains("STEADY"));
     }
 }
