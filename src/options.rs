@@ -8,6 +8,7 @@ pub struct Options {
     pub headless: bool,
     pub input_path: Option<PathBuf>,
     pub effect: Option<String>,
+    pub effect_args: Vec<String>,
     pub cols: i32,
     pub rows: i32,
     pub frames: usize,
@@ -30,6 +31,7 @@ impl Default for Options {
             headless: false,
             input_path: None,
             effect: None,
+            effect_args: Vec::new(),
             cols: 0,
             rows: 0,
             frames: 30,
@@ -83,6 +85,7 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
             "-h" | "--help" => return Ok(None),
             "-i" | "--input" | "--input-file" => out.input_path = Some(take("--input")?.into()),
             "--effect" => out.effect = Some(take("--effect")?),
+            "--effect-args" => out.effect_args = split_args(&take("--effect-args")?),
             "-R" | "--random-effect" | "--random" => out.effect = None,
             "--include-effects" => out.include_effects = split_list(&take("--include-effects")?),
             "--exclude-effects" => out.exclude_effects = split_list(&take("--exclude-effects")?),
@@ -114,7 +117,16 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
         }
         i += 1;
     }
+    if !out.effect_args.is_empty()
+        && matches!(out.effect.as_deref(), None | Some("") | Some("random"))
+    {
+        bail!("--effect-args needs --effect NAME");
+    }
     Ok(Some(out))
+}
+
+fn split_args(value: &str) -> Vec<String> {
+    value.split_whitespace().map(str::to_owned).collect()
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -159,6 +171,8 @@ Frames are committed only after content invalidation and compositor readiness.
   -h, --help              show this help
   -i, --input PATH        input text (also --input-file)
   --effect NAME           pin one effect (still loops it)
+  --effect-args "ARGS"    pass ttfx options to the pinned effect, e.g.
+                          "--rain-color-gradient 7dcfff 7aa2f7"
   -R, --random-effect     pick a random effect (default)
   --include-effects LIST  limit random pick (comma-separated)
   --exclude-effects LIST  skip these when random
@@ -183,6 +197,27 @@ then the bundled assets/screensaver.txt.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_effect_args() {
+        let options = parse_from([
+            "--effect".into(),
+            "matrix".into(),
+            "--effect-args".into(),
+            "--highlight-color 7dcfff  --rain-time 5".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            options.effect_args,
+            ["--highlight-color", "7dcfff", "--rain-time", "5"]
+        );
+    }
+
+    #[test]
+    fn effect_args_need_a_pinned_effect() {
+        assert!(parse_from(["--effect-args".into(), "--rain-time 5".into()]).is_err());
+    }
 
     #[test]
     fn parses_force_and_effect() {
